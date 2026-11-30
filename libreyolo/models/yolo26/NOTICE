@@ -1,0 +1,35 @@
+LibreYOLO26 -- provenance
+=========================
+
+Architecture source: Ultralytics YOLO26 detection models
+Upstream: https://github.com/ultralytics/ultralytics (package ultralytics 8.4.222)
+Upstream license: AGPL-3.0 (code and the official yolo26{n,s,m,l,x}.pt weights)
+
+This family exists in the fork github.com/Crafter3149/libreyolo. Its owner
+decided that LibreYOLO's rule against AGPL-derived architectures and weights
+does not apply to the fork; the family is not offered to upstream LibreYOLO.
+
+What was taken from upstream: the layer graph, the widths, depths, kernels and
+attention head counts of each size, and the parameter layout. They were read
+from the official checkpoints' model yaml, module tree, per-module attributes
+and state dicts, so that the official weights load by renaming keys alone. To
+build the reference side of weights/parity_yolo26.py and to match FP32
+rounding, the forward methods of the official Detect head and Attention block
+were read in the installed package; the native attention therefore scales the
+query before the score product, as the official block does.
+
+What was not taken: no Ultralytics source file was copied, translated function
+by function or bundled. nn.py, model.py and convert.py are LibreYOLO code
+written against the layout above. The convolution block is LibreYOLO's YOLO9
+Conv (MIT, MultimediaTechLab/YOLO; see THIRD_PARTY_NOTICES.txt).
+
+Weights: none are shipped or hosted. Converted checkpoints derive from the
+official AGPL-3.0 weights and carry their terms; users convert them locally
+with weights/convert_yolo26_weights.py. The ultralytics package is not a
+LibreYOLO dependency; it is needed only to read the official checkpoint files
+and to run the reference side of the parity script, in a separate environment.
+
+The MIT branch yolo11-native-port of github.com/ps2chiper/libreyolo was
+reviewed for reusable C3k2, SPPF and C2PSA code; none was used, because its
+blocks differ from the official YOLO26 layout (no C3k inner block, SPPF with an
+activated projection and no residual, a different bottleneck width).

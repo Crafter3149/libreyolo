@@ -48,6 +48,11 @@ _METADATA_CONVERSION_HELP = (
 # one_to_one_class_convs) must win first.
 from .ec.model import LibreEC  # noqa: E402
 from .yolox.model import LibreYOLOX  # noqa: E402
+# YOLO26 before YOLO9-E2E: official YOLO26 state dicts name their one-to-one
+# towers ``one2one_cv2`` / ``one2one_cv3``, the legacy E2E markers, so the
+# broad LibreYOLO9E2E recognizer also claims them. YOLO26's recognizer maps
+# every key and requires a four-channel box output, so it is the specific one.
+from .yolo26.model import LibreYOLO26  # noqa: E402
 from .yolo9_e2e.model import LibreYOLO9E2E  # noqa: E402
 from .yolo9_p2.model import LibreYOLO9P2  # noqa: E402  (must precede LibreYOLO9: P2 checkpoints also match the base backbone/neck patterns)
 from .yolo9.model import LibreYOLO9  # noqa: E402
@@ -965,6 +970,7 @@ __all__ = [
     "LibreYOLO2",
     "LibreYOLO1",
     "LibreYOLO7",
+    "LibreYOLO26",
     "LibreHRNet",
     "LibreDEKR",
     "LibreRTDETR",

@@ -62,6 +62,7 @@ MODEL_GROUPS: dict[str, str] = {
     # g3 - inference-only specialists
     "levjepa": "g3",
     "lwdetr": "g3",
+    "yolo26": "g3",
     "riodetrv2": "g3",
     "detr": "g3",
     "deformable_detr": "g3",

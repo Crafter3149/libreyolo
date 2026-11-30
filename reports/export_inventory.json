@@ -3308,6 +3308,32 @@
     "available": true,
     "group": "g4"
   },
+  "yolo26": {
+    "class": "libreyolo.models.yolo26.model.LibreYOLO26",
+    "tasks": [
+      "detect"
+    ],
+    "default_task": "detect",
+    "sizes": {
+      "n": 640,
+      "s": 640,
+      "m": 640,
+      "l": 640,
+      "x": 640
+    },
+    "default_imgsz": {
+      "n": 640,
+      "s": 640,
+      "m": 640,
+      "l": 640,
+      "x": 640
+    },
+    "task_sizes": {},
+    "export_override": "blocked",
+    "optional_extra": null,
+    "available": true,
+    "group": "g3"
+  },
   "yolo3": {
     "class": "libreyolo.models.yolo3.model.LibreYOLO3",
     "tasks": [

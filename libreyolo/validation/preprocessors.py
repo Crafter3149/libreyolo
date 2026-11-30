@@ -648,6 +648,20 @@ class YOLO9E2EValPreprocessor(YOLO9ValPreprocessor):
     """
 
 
+class YOLO26ValPreprocessor(YOLO9ValPreprocessor):
+    """YOLO26: the YOLO9 recipe (gray 114 letterbox, RGB, 0-1) with the pad
+    always centered, as the official models are evaluated."""
+
+    def __init__(
+        self,
+        img_size: Tuple[int, int],
+        max_labels: int = 120,
+        pad_value: int = 114,
+        letterbox_pad: str | None = "center",
+    ):
+        super().__init__(img_size, max_labels, pad_value=pad_value, letterbox_pad=letterbox_pad)
+
+
 class DarknetValPreprocessor(YOLO9ValPreprocessor):
     """Darknet families (YOLOv2/v3/v4): letterbox, RGB, 0-1, ~0.5 gray pad.
 

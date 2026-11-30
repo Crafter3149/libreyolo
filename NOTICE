@@ -531,6 +531,20 @@ Faster R-CNN / TorchVision (BSD-3-Clause)
     not an explicit checkpoint-specific grant, and repeat torchvision's
     pretrained-model terms caveat.
 
+YOLO26 / Ultralytics architecture (AGPL-3.0 upstream; fork-only)
+    Path:    libreyolo/models/yolo26/,
+             libreyolo/postprocess/yolo26.py
+    Notice:  libreyolo/models/yolo26/NOTICE
+    Source:  https://github.com/ultralytics/ultralytics (ultralytics 8.4.222)
+
+    The YOLO26 layer graph, per-size widths, depths, kernels, attention head
+    counts and parameter layout were read from the official AGPL-3.0
+    checkpoints, model yaml and module tree so that the official weights load
+    by key renaming. The forward code is LibreYOLO code; no Ultralytics source
+    is bundled. This family is specific to the Crafter3149/libreyolo fork.
+    No weights are shipped or hosted; converted weights keep the AGPL-3.0
+    terms of the official checkpoints.
+
 RetinaNet / TorchVision (BSD-3-Clause)
     Path:    libreyolo/models/retinanet/
     License: libreyolo/models/retinanet/NOTICE

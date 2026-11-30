@@ -1,0 +1,388 @@
+"""YOLO26 detection network: size table, building blocks, NMS-free head.
+
+The layer graph, the widths, depths and kernels of every size, the attention
+head counts and the parameter layout follow the official YOLO26 detection
+models (``yolo26{n,s,m,l,x}.pt``), read from their model definition, module
+tree and state dicts so that the official checkpoints load by renaming keys
+alone (:mod:`.convert`). The forward code is LibreYOLO code written against
+that layout. The convolution block is the YOLO9 :class:`~..yolo9.nn.Conv`
+(convolution, batch norm with eps 1e-3, SiLU), whose parameter names and
+normalization constants match the official ones.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import Dict, List, Literal, Sequence, Tuple
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch import Tensor
+
+from ..yolo9.nn import Conv
+
+InnerBlock = Literal["bottleneck", "c3k", "attention"]
+
+
+@dataclass(frozen=True)
+class YOLO26Size:
+    """Compound scaling of one YOLO26 size.
+
+    Every layer is declared once with a base width and repeat count; a size
+    only rescales them. The one structural choice that differs per size is the
+    inner block of the two shallow backbone stages.
+
+    Attributes:
+        depth: Multiplier on the base repeat count of a stage.
+        width: Multiplier on the base channel count of a layer.
+        max_channels: Cap on a base channel count before ``width`` applies.
+        shallow_block: Inner block of backbone stages 1 and 2.
+    """
+
+    depth: float
+    width: float
+    max_channels: int
+    shallow_block: InnerBlock
+
+    def channels(self, base: int) -> int:
+        """Scaled width, rounded up to a multiple of 8."""
+        return math.ceil(min(base, self.max_channels) * self.width / 8) * 8
+
+    def repeats(self, base: int) -> int:
+        """Scaled repeat count, at least one."""
+        return max(round(base * self.depth), 1)
+
+
+YOLO26_SIZES: Dict[str, YOLO26Size] = {
+    "n": YOLO26Size(depth=0.50, width=0.25, max_channels=1024, shallow_block="bottleneck"),
+    "s": YOLO26Size(depth=0.50, width=0.50, max_channels=1024, shallow_block="bottleneck"),
+    "m": YOLO26Size(depth=0.50, width=1.00, max_channels=512, shallow_block="c3k"),
+    "l": YOLO26Size(depth=1.00, width=1.00, max_channels=512, shallow_block="c3k"),
+    "x": YOLO26Size(depth=1.00, width=1.50, max_channels=512, shallow_block="c3k"),
+}
+
+STRIDES = (8, 16, 32)
+HEAD_DIM = 64  # channels per attention head
+
+
+# =============================================================================
+# Building blocks
+# =============================================================================
+
+
+class Bottleneck(nn.Module):
+    """Two 3x3 convolutions through ``hidden`` channels, plus the input."""
+
+    def __init__(self, channels: int, hidden: int):
+        super().__init__()
+        self.cv1 = Conv(channels, hidden, 3)
+        self.cv2 = Conv(hidden, channels, 3)
+
+    def forward(self, x: Tensor) -> Tensor:
+        return x + self.cv2(self.cv1(x))
+
+
+class C3k(nn.Module):
+    """CSP block: one half-width branch through two bottlenecks, one direct."""
+
+    def __init__(self, channels: int):
+        super().__init__()
+        half = channels // 2
+        self.cv1 = Conv(channels, half, 1)
+        self.cv2 = Conv(channels, half, 1)
+        self.cv3 = Conv(2 * half, channels, 1)
+        self.m = nn.Sequential(Bottleneck(half, half), Bottleneck(half, half))
+
+    def forward(self, x: Tensor) -> Tensor:
+        return self.cv3(torch.cat((self.m(self.cv1(x)), self.cv2(x)), dim=1))
+
+
+class Attention(nn.Module):
+    """Multi-head self-attention over a feature map with a depthwise position term.
+
+    One 1x1 projection packs, per head, a query and a key of ``head_dim / 2``
+    channels and a value of ``head_dim`` channels. The position term is a 3x3
+    depthwise convolution of the values, added to the attended values before
+    the output projection.
+    """
+
+    def __init__(self, channels: int):
+        super().__init__()
+        self.num_heads = channels // HEAD_DIM
+        self.key_dim = HEAD_DIM // 2
+        self.scale = self.key_dim**-0.5
+        packed = channels + 2 * self.key_dim * self.num_heads
+        self.qkv = Conv(channels, packed, 1, activation=False)
+        self.proj = Conv(channels, channels, 1, activation=False)
+        self.pe = Conv(channels, channels, 3, groups=channels, activation=False)
+
+    def forward(self, x: Tensor) -> Tensor:
+        batch, channels, height, width = x.shape
+        query, key, value = (
+            self.qkv(x)
+            .view(batch, self.num_heads, -1, height * width)
+            .split((self.key_dim, self.key_dim, HEAD_DIM), dim=2)
+        )
+        # Scaling the query before the product (not the scores after it) keeps
+        # FP32 rounding identical to the official models.
+        weights = ((query * self.scale).transpose(-2, -1) @ key).softmax(dim=-1)
+        attended = (value @ weights.transpose(-2, -1)).view(batch, channels, height, width)
+        value_map = value.reshape(batch, channels, height, width)
+        return self.proj(attended + self.pe(value_map))
+
+
+class PSABlock(nn.Module):
+    """Residual attention followed by a residual two-layer 1x1 feed-forward."""
+
+    def __init__(self, channels: int):
+        super().__init__()
+        self.attn = Attention(channels)
+        self.ffn = nn.Sequential(
+            Conv(channels, 2 * channels, 1),
+            Conv(2 * channels, channels, 1, activation=False),
+        )
+
+    def forward(self, x: Tensor) -> Tensor:
+        x = x + self.attn(x)
+        return x + self.ffn(x)
+
+
+def _inner_block(kind: InnerBlock, channels: int) -> nn.Module:
+    if kind == "bottleneck":
+        return Bottleneck(channels, channels // 2)
+    if kind == "c3k":
+        return C3k(channels)
+    return nn.Sequential(Bottleneck(channels, channels // 2), PSABlock(channels))
+
+
+class C3k2(nn.Module):
+    """Split a projection in two, chain inner blocks on one half, fuse all parts."""
+
+    def __init__(
+        self,
+        in_channels: int,
+        out_channels: int,
+        *,
+        repeats: int,
+        inner: InnerBlock,
+        expansion: float = 0.5,
+    ):
+        super().__init__()
+        hidden = int(out_channels * expansion)
+        self.cv1 = Conv(in_channels, 2 * hidden, 1)
+        self.cv2 = Conv((2 + repeats) * hidden, out_channels, 1)
+        self.m = nn.ModuleList(_inner_block(inner, hidden) for _ in range(repeats))
+
+    def forward(self, x: Tensor) -> Tensor:
+        parts = list(self.cv1(x).chunk(2, dim=1))
+        for block in self.m:
+            parts.append(block(parts[-1]))
+        return self.cv2(torch.cat(parts, dim=1))
+
+
+class SPPF(nn.Module):
+    """Linear 1x1 projection, three chained 5x5 max pools, fusion, plus the input."""
+
+    POOLS = 3
+
+    def __init__(self, channels: int):
+        super().__init__()
+        half = channels // 2
+        self.cv1 = Conv(channels, half, 1, activation=False)
+        self.cv2 = Conv(half * (self.POOLS + 1), channels, 1)
+        self.m = nn.MaxPool2d(kernel_size=5, stride=1, padding=2)
+
+    def forward(self, x: Tensor) -> Tensor:
+        parts = [self.cv1(x)]
+        for _ in range(self.POOLS):
+            parts.append(self.m(parts[-1]))
+        return x + self.cv2(torch.cat(parts, dim=1))
+
+
+class C2PSA(nn.Module):
+    """Split a projection in two, attention blocks on one half, fuse."""
+
+    def __init__(self, channels: int, repeats: int):
+        super().__init__()
+        half = channels // 2
+        self.cv1 = Conv(channels, 2 * half, 1)
+        self.cv2 = Conv(2 * half, channels, 1)
+        self.m = nn.Sequential(*(PSABlock(half) for _ in range(repeats)))
+
+    def forward(self, x: Tensor) -> Tensor:
+        direct, attended = self.cv1(x).chunk(2, dim=1)
+        return self.cv2(torch.cat((direct, self.m(attended)), dim=1))
+
+
+# =============================================================================
+# Backbone, neck, head
+# =============================================================================
+
+
+def _upsample(x: Tensor) -> Tensor:
+    return F.interpolate(x, scale_factor=2.0, mode="nearest")
+
+
+class Backbone26(nn.Module):
+    """Strided stem, four C3k2 stages, SPPF and C2PSA; returns P3, P4, P5."""
+
+    def __init__(self, size: YOLO26Size):
+        super().__init__()
+        c, r = size.channels, size.repeats
+        self.stem = Conv(3, c(64), 3, stride=2)
+        self.down1 = Conv(c(64), c(128), 3, stride=2)
+        self.stage1 = C3k2(c(128), c(256), repeats=r(2), inner=size.shallow_block, expansion=0.25)
+        self.down2 = Conv(c(256), c(256), 3, stride=2)
+        self.stage2 = C3k2(c(256), c(512), repeats=r(2), inner=size.shallow_block, expansion=0.25)
+        self.down3 = Conv(c(512), c(512), 3, stride=2)
+        self.stage3 = C3k2(c(512), c(512), repeats=r(2), inner="c3k")
+        self.down4 = Conv(c(512), c(1024), 3, stride=2)
+        self.stage4 = C3k2(c(1024), c(1024), repeats=r(2), inner="c3k")
+        self.sppf = SPPF(c(1024))
+        self.psa = C2PSA(c(1024), repeats=r(2))
+        self.out_channels = (c(512), c(512), c(1024))
+
+    def forward(self, x: Tensor) -> Tuple[Tensor, Tensor, Tensor]:
+        x = self.stage1(self.down1(self.stem(x)))
+        p3 = self.stage2(self.down2(x))
+        p4 = self.stage3(self.down3(p3))
+        p5 = self.psa(self.sppf(self.stage4(self.down4(p4))))
+        return p3, p4, p5
+
+
+class Neck26(nn.Module):
+    """Top-down then bottom-up path aggregation over P3, P4, P5."""
+
+    def __init__(self, size: YOLO26Size):
+        super().__init__()
+        c, r = size.channels, size.repeats
+        self.top_down_p4 = C3k2(c(1024) + c(512), c(512), repeats=r(2), inner="c3k")
+        self.top_down_p3 = C3k2(c(512) + c(512), c(256), repeats=r(2), inner="c3k")
+        self.down_p3 = Conv(c(256), c(256), 3, stride=2)
+        self.bottom_up_p4 = C3k2(c(256) + c(512), c(512), repeats=r(2), inner="c3k")
+        self.down_p4 = Conv(c(512), c(512), 3, stride=2)
+        self.bottom_up_p5 = C3k2(c(512) + c(1024), c(1024), repeats=1, inner="attention")
+        self.out_channels = (c(256), c(512), c(1024))
+
+    def forward(self, p3: Tensor, p4: Tensor, p5: Tensor) -> Tuple[Tensor, Tensor, Tensor]:
+        t4 = self.top_down_p4(torch.cat((_upsample(p5), p4), dim=1))
+        n3 = self.top_down_p3(torch.cat((_upsample(t4), p3), dim=1))
+        n4 = self.bottom_up_p4(torch.cat((self.down_p3(n3), t4), dim=1))
+        n5 = self.bottom_up_p5(torch.cat((self.down_p4(n4), p5), dim=1))
+        return n3, n4, n5
+
+
+def _box_towers(in_channels: Sequence[int], width: int) -> nn.ModuleList:
+    return nn.ModuleList(
+        nn.Sequential(Conv(ch, width, 3), Conv(width, width, 3), nn.Conv2d(width, 4, 1))
+        for ch in in_channels
+    )
+
+
+def _class_towers(in_channels: Sequence[int], width: int, num_classes: int) -> nn.ModuleList:
+    def separable(c_in: int, c_out: int) -> nn.Sequential:
+        return nn.Sequential(Conv(c_in, c_in, 3, groups=c_in), Conv(c_in, c_out, 1))
+
+    return nn.ModuleList(
+        nn.Sequential(separable(ch, width), separable(width, width), nn.Conv2d(width, num_classes, 1))
+        for ch in in_channels
+    )
+
+
+class YOLO26Head(nn.Module):
+    """Anchor-free head with a one-to-many and a one-to-one branch.
+
+    Each branch has, per pyramid level, a box tower emitting the four
+    left/top/right/bottom distances from the cell center (in stride units, no
+    distribution) and a class tower emitting per-class logits. Training would
+    supervise both branches; inference decodes only the one-to-one branch,
+    whose predictions are reduced by top-K selection instead of NMS
+    (:mod:`libreyolo.postprocess.yolo26`).
+
+    Forward contract:
+        * training: ``{"one_to_many": raw, "one_to_one": raw}``, each a list of
+          per-level ``(B, 4 + nc, H, W)`` maps; the one-to-one branch reads
+          detached features.
+        * eval: ``(decoded, raw)`` of the one-to-one branch, ``decoded`` being
+          ``(B, 4 + nc, A)`` xyxy boxes in input pixels and sigmoid scores.
+    """
+
+    def __init__(self, in_channels: Sequence[int], num_classes: int):
+        super().__init__()
+        self.num_classes = num_classes
+        self.export = False
+        box_width = max(16, in_channels[0] // 4, 4)
+        class_width = max(in_channels[0], min(num_classes, 100))
+        self.one_to_many_box = _box_towers(in_channels, box_width)
+        self.one_to_many_cls = _class_towers(in_channels, class_width, num_classes)
+        self.one_to_one_box = _box_towers(in_channels, box_width)
+        self.one_to_one_cls = _class_towers(in_channels, class_width, num_classes)
+
+    @staticmethod
+    def branch(features: Sequence[Tensor], box: nn.ModuleList, cls: nn.ModuleList) -> List[Tensor]:
+        return [torch.cat((b(f), c(f)), dim=1) for f, b, c in zip(features, box, cls)]
+
+    @staticmethod
+    def decode(raw: Sequence[Tensor]) -> Tensor:
+        """``(B, 4 + nc, A)``: xyxy boxes in input pixels, then sigmoid scores."""
+        centers, strides = [], []
+        for level, stride in zip(raw, STRIDES):
+            height, width = level.shape[-2:]
+            ys = torch.arange(height, device=level.device, dtype=level.dtype) + 0.5
+            xs = torch.arange(width, device=level.device, dtype=level.dtype) + 0.5
+            grid_y, grid_x = torch.meshgrid(ys, xs, indexing="ij")
+            centers.append(torch.stack((grid_x, grid_y)).flatten(1))
+            strides.append(torch.full((1, height * width), float(stride), device=level.device, dtype=level.dtype))
+        center = torch.cat(centers, dim=1)
+        stride = torch.cat(strides, dim=1)
+        flat = torch.cat([level.flatten(2) for level in raw], dim=2)
+        left_top, right_bottom, logits = flat.split((2, 2, flat.shape[1] - 4), dim=1)
+        boxes = torch.cat((center - left_top, center + right_bottom), dim=1) * stride
+        return torch.cat((boxes, logits.sigmoid()), dim=1)
+
+    def forward(self, features: Sequence[Tensor]):
+        if self.training:
+            return {
+                "one_to_many": self.branch(features, self.one_to_many_box, self.one_to_many_cls),
+                "one_to_one": self.branch(
+                    [f.detach() for f in features], self.one_to_one_box, self.one_to_one_cls
+                ),
+            }
+        raw = self.branch(features, self.one_to_one_box, self.one_to_one_cls)
+        return self.decode(raw), raw
+
+
+class LibreYOLO26Model(nn.Module):
+    """YOLO26 backbone, neck and two-branch head for one size of the table."""
+
+    def __init__(self, size: str = "n", nb_classes: int = 80):
+        super().__init__()
+        if size not in YOLO26_SIZES:
+            raise ValueError(f"Invalid size: {size}. Must be one of: {list(YOLO26_SIZES)}")
+        self.size = size
+        self.nc = nb_classes
+        spec = YOLO26_SIZES[size]
+        self.backbone = Backbone26(spec)
+        self.neck = Neck26(spec)
+        self.head = YOLO26Head(self.neck.out_channels, nb_classes)
+
+    def forward(self, x: Tensor):
+        """Training: the head's raw branch dict. Eval: ``{"predictions", "raw_outputs"}``,
+        or the predictions tensor alone when ``head.export`` is set."""
+        out = self.head(self.neck(*self.backbone(x)))
+        if self.training:
+            return out
+        predictions, raw = out
+        if self.head.export:
+            return predictions
+        return {"predictions": predictions, "raw_outputs": raw}
+
+
+__all__ = [
+    "YOLO26_SIZES",
+    "YOLO26Size",
+    "YOLO26Head",
+    "LibreYOLO26Model",
+]

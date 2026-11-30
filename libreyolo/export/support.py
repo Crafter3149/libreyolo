@@ -109,6 +109,9 @@ _add("blocked", ("gtr",), ("segment",),
      tuple(fmt for fmt in EXPORT_FORMATS if fmt not in ("onnx", "torchscript")),
      reason="GTR currently implements only portable ONNX and TorchScript export.")
 
+_add("blocked", ("yolo26",), ("detect",), EXPORT_FORMATS,
+     reason="YOLO26 is inference-only in PyTorch; no export path or runtime parity exists yet.")
+
 # Existing parity-backed paths. New validated rows must land with a parity test.
 _add(
     "validated",

@@ -501,6 +501,7 @@ def _is_nms_free_family(model_family: Optional[str]) -> bool:
         "rtdetrv2",
         "rtdetrv4",
         "yolo9_e2e",
+        "yolo26",
     }
 
 
@@ -2591,7 +2592,7 @@ class BaseBackend(ABC):
         if self.task == "pose" and len(all_outputs) >= 2:
             keypoints_all = np.asarray(all_outputs[1][0], dtype=np.float32)
 
-        if self.model_family == "yolo9_e2e" and self.task == "detect":
+        if self.model_family in ("yolo9_e2e", "yolo26") and self.task == "detect":
             # NMS-free one-to-one head: keep the max_det best (anchor, class)
             # pairs of the flattened (N, nc) score matrix, highest first,
             # then apply the confidence threshold. No NMS runs afterwards.
