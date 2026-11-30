@@ -85,8 +85,7 @@ def test_detect_size_and_classes_from_tensors(size):
     [(False, "one_to_many_box", "one_to_many_cls"), (True, "one_to_one_box", "one_to_one_cls")],
 )
 def test_eval_forward_decodes_the_selected_branch(end2end, box, cls):
-    torch.manual_seed(0)
-    model = LibreYOLO26Model("n").eval()
+    model = _model_with_distinct_branches()
     x = torch.rand(1, 3, 320, 320)
     with torch.no_grad():
         out = model(x, end2end=end2end)
@@ -101,9 +100,19 @@ def test_eval_forward_decodes_the_selected_branch(end2end, box, cls):
         assert model(x, end2end=end2end).shape == (1, 84, 2100)
 
 
-def test_branches_differ():
+def _model_with_distinct_branches() -> LibreYOLO26Model:
+    """A random network whose one-to-one branch no longer equals the one-to-many
+    branch it is initialized from, as after training."""
     torch.manual_seed(0)
     model = LibreYOLO26Model("n").eval()
+    with torch.no_grad():
+        for p in model.head.one_to_one_cls.parameters():
+            p.add_(torch.randn_like(p) * 0.1)
+    return model
+
+
+def test_branches_differ():
+    model = _model_with_distinct_branches()
     x = torch.rand(1, 3, 64, 64)
     with torch.no_grad():
         assert not torch.equal(model(x)["predictions"], model(x, end2end=True)["predictions"])
