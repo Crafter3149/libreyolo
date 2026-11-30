@@ -42,6 +42,21 @@ SOFTWARE.
 =======================================================================
 
 --------------------------------------------------------------------
+YOLO26 architecture (Ultralytics)
+--------------------------------------------------------------------
+Upstream: https://github.com/ultralytics/ultralytics (ultralytics 8.4.222)
+License: AGPL-3.0 (code and official weights)
+Used for: layer graph, per-size widths, depths, kernels, attention head
+          counts and parameter layout of libreyolo/models/yolo26/, read from
+          the official yolo26{n,s,m,l,x}.pt checkpoints, model yaml and module
+          tree.
+
+Fork-only family (github.com/Crafter3149/libreyolo); see
+libreyolo/models/yolo26/NOTICE for what was read, what was written for
+LibreYOLO, and the weight terms. No Ultralytics source is copied or bundled,
+and ultralytics is not a dependency.
+
+--------------------------------------------------------------------
 LeVJEPA architecture and Hugging Face Transformers
 --------------------------------------------------------------------
 Architecture paper: https://arxiv.org/abs/2608.27395

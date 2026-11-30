@@ -5,6 +5,15 @@ based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Releases
 before 1.4.0 are documented in the
 [GitHub Releases](https://github.com/LibreYOLO/libreyolo/releases) only.
 
+## [Unreleased]
+
+### Added
+
+#### Models and tasks
+
+- **YOLO26 NMS-free detection: `LibreYOLO26`, sizes n/s/m/l/x.**
+  Anchor-free detector whose one-to-one head is decoded and reduced by top-K selection, without NMS or distribution regression. All five official checkpoints load with every tensor name and shape matched, by key renaming alone (`weights/convert_yolo26_weights.py`); `weights/parity_yolo26.py` compares raw head outputs and final detections against the official models. No weights are published: convert an official checkpoint and load it by path. Inference only; `train()` and `export()` raise.
+
 ## [1.8.0] - 2026-11-15
 
 This release adds Axelera Metis export for 23 families, a new optical flow task with eight families, document OCR and layout parsing (DeepSeek-OCR, PaddleOCR-VL, GLM-OCR, Falcon OCR, PP-DocLayoutV3), eleven LibreGen families (image-to-mesh, image-to-Gaussians, text-to-image, image-to-depth), InstantHMR body meshes, RiO-DETRv2 oriented boxes, grayscale training, tracking on exported models and Ultralytics-style result indexing. 53 merged pull requests (#993 to #1055). Some calls return different numbers or shapes than in 1.7.4: `results[0]` and iteration over a single-image `Results`, `val()` on several exported families, relative dataset YAML paths, `SAMPLE_IMAGE` and RF-DETR training defaults. Read **Changed** before upgrading.
