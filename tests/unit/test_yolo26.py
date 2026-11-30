@@ -361,6 +361,16 @@ def test_postprocess_maps_boxes_through_the_letterbox_and_clips():
     torch.testing.assert_close(out["boxes"][0], torch.tensor([0.0, 10.0, 640.0, 50.0]))
 
 
+@pytest.mark.parametrize("end2end", [False, True])
+def test_half_precision_predictions_are_postprocessed_in_float32(end2end):
+    placement = Letterbox.fit(853, 1280, 640, stride=32)
+    half = _decoded([((300.3, 200.7, 600.9, 500.1), (0.9,)), ((10.2, 20.6, 90.4, 80.8), (0.6,))]).half()
+    kwargs = {"letterbox": placement, "original_size": (1280, 853), "end2end": end2end}
+    out, reference = postprocess(half, **kwargs), postprocess(half.float(), **kwargs)
+    assert out["boxes"].dtype == out["scores"].dtype == torch.float32
+    torch.testing.assert_close(out["boxes"], reference["boxes"], rtol=0, atol=0)
+
+
 # =============================================================================
 # LibreYOLO26: the end2end switch and the official defaults
 # =============================================================================
