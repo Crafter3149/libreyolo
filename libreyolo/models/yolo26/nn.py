@@ -1,4 +1,4 @@
-"""YOLO26 detection network: size table, building blocks, NMS-free head.
+"""YOLO26 detection network: size table, building blocks, two-branch head.
 
 The layer graph, the widths, depths and kernels of every size, the attention
 head counts and the parameter layout follow the official YOLO26 detection
@@ -297,15 +297,16 @@ class YOLO26Head(nn.Module):
     Each branch has, per pyramid level, a box tower emitting the four
     left/top/right/bottom distances from the cell center (in stride units, no
     distribution) and a class tower emitting per-class logits. Training would
-    supervise both branches; inference decodes only the one-to-one branch,
-    whose predictions are reduced by top-K selection instead of NMS
+    supervise both branches; inference decodes one of them: the one-to-many
+    branch, whose predictions go through NMS, or with ``end2end`` the
+    one-to-one branch, reduced by top-K selection instead
     (:mod:`libreyolo.postprocess.yolo26`).
 
     Forward contract:
         * training: ``{"one_to_many": raw, "one_to_one": raw}``, each a list of
           per-level ``(B, 4 + nc, H, W)`` maps; the one-to-one branch reads
           detached features.
-        * eval: ``(decoded, raw)`` of the one-to-one branch, ``decoded`` being
+        * eval: ``(decoded, raw)`` of the selected branch, ``decoded`` being
           ``(B, 4 + nc, A)`` xyxy boxes in input pixels and sigmoid scores.
     """
 
@@ -342,7 +343,7 @@ class YOLO26Head(nn.Module):
         boxes = torch.cat((center - left_top, center + right_bottom), dim=1) * stride
         return torch.cat((boxes, logits.sigmoid()), dim=1)
 
-    def forward(self, features: Sequence[Tensor]):
+    def forward(self, features: Sequence[Tensor], end2end: bool = False):
         if self.training:
             return {
                 "one_to_many": self.branch(features, self.one_to_many_box, self.one_to_many_cls),
@@ -350,7 +351,10 @@ class YOLO26Head(nn.Module):
                     [f.detach() for f in features], self.one_to_one_box, self.one_to_one_cls
                 ),
             }
-        raw = self.branch(features, self.one_to_one_box, self.one_to_one_cls)
+        if end2end:
+            raw = self.branch(features, self.one_to_one_box, self.one_to_one_cls)
+        else:
+            raw = self.branch(features, self.one_to_many_box, self.one_to_many_cls)
         return self.decode(raw), raw
 
 
@@ -368,10 +372,11 @@ class LibreYOLO26Model(nn.Module):
         self.neck = Neck26(spec)
         self.head = YOLO26Head(self.neck.out_channels, nb_classes)
 
-    def forward(self, x: Tensor):
-        """Training: the head's raw branch dict. Eval: ``{"predictions", "raw_outputs"}``,
-        or the predictions tensor alone when ``head.export`` is set."""
-        out = self.head(self.neck(*self.backbone(x)))
+    def forward(self, x: Tensor, end2end: bool = False):
+        """Training: the head's raw branch dict. Eval: ``{"predictions", "raw_outputs"}``
+        of the one-to-many branch, or of the one-to-one branch with ``end2end``;
+        the predictions tensor alone when ``head.export`` is set."""
+        out = self.head(self.neck(*self.backbone(x)), end2end=end2end)
         if self.training:
             return out
         predictions, raw = out

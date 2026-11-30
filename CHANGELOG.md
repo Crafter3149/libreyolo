@@ -11,8 +11,8 @@ before 1.4.0 are documented in the
 
 #### Models and tasks
 
-- **YOLO26 NMS-free detection: `LibreYOLO26`, sizes n/s/m/l/x.**
-  Anchor-free detector whose one-to-one head is decoded and reduced by top-K selection, without NMS or distribution regression. All five official checkpoints load with every tensor name and shape matched, by key renaming alone (`weights/convert_yolo26_weights.py`); `weights/parity_yolo26.py` compares raw head outputs and final detections against the official models. No weights are published: convert an official checkpoint and load it by path. Inference only; `train()` and `export()` raise.
+- **YOLO26 detection: `LibreYOLO26`, sizes n/s/m/l/x.**
+  Anchor-free detector with a one-to-many and a one-to-one head and no distribution regression. `predict()` and `val()` run as the official predictor and validator do by default: the one-to-many branch with NMS (IoU 0.5 for `predict()`, 0.7 for `val()`), the official letterbox rounding, and for `predict()` a canvas padded only to the next multiple of 32. `LibreYOLO26(..., end2end=True)` runs the one-to-one branch with top-K selection and no NMS. All five official checkpoints load with every tensor name and shape matched, by key renaming alone (`weights/convert_yolo26_weights.py`); `weights/parity_yolo26.py` compares raw head outputs and final detections against the official models, `weights/parity_yolo26_predict.py` compares `predict()` on real images and `val()` on COCO. No weights are published: convert an official checkpoint and load it by path. Inference only; `train()` and `export()` raise.
 
 ## [1.8.0] - 2026-11-15
 

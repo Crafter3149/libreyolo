@@ -18,9 +18,16 @@ rounding, the forward methods of the official Detect head and Attention block
 were read in the installed package; the native attention therefore scales the
 query before the score product, as the official block does.
 
+The inference behaviour that libreyolo/preprocess/yolo26.py,
+libreyolo/postprocess/yolo26.py and YOLO26ValPreprocessor reproduce (which
+head branch runs by default, the letterbox rounding, canvas and pad of the
+predictor and of the validator, the NMS thresholds) was read from running the
+official predictor and validator, by capturing the tensors they feed the
+network and from their documented options, not from their source.
+
 What was not taken: no Ultralytics source file was copied, translated function
-by function or bundled. nn.py, model.py and convert.py are LibreYOLO code
-written against the layout above. The convolution block is LibreYOLO's YOLO9
+by function or bundled. nn.py, model.py, convert.py and the files above are
+LibreYOLO code written against the layout and behaviour above. The convolution block is LibreYOLO's YOLO9
 Conv (MIT, MultimediaTechLab/YOLO; see THIRD_PARTY_NOTICES.txt).
 
 Weights: none are shipped or hosted. Converted checkpoints derive from the

@@ -1,8 +1,11 @@
-"""Unit tests for LibreYOLO26 (NMS-free YOLO26 detection, inference only).
+"""Unit tests for LibreYOLO26 (YOLO26 detection, inference only).
 
 PR-gate safe: no real weights, no network. Numerical parity against the
-official checkpoints is ``weights/parity_yolo26.py``; these tests pin the
-layout those checkpoints need, the key mapping, decoding and the factory.
+official checkpoints is ``weights/parity_yolo26.py`` (network) and
+``weights/parity_yolo26_predict.py`` (``predict()`` and ``val()``); these
+tests pin the layout those checkpoints need, the key mapping, decoding, the
+letterbox and NMS rules the official predictor and validator follow, and the
+factory.
 """
 
 from __future__ import annotations
@@ -23,7 +26,10 @@ from libreyolo.models.yolo26.convert import (
     upstream_to_native_key,
 )
 from libreyolo.models.yolo26.nn import YOLO26_SIZES, LibreYOLO26Model, YOLO26Head
+from libreyolo.postprocess.yolo26 import postprocess
+from libreyolo.preprocess.yolo26 import Letterbox
 from libreyolo.utils.serialization import build_class_names, wrap_libreyolo_checkpoint
+from libreyolo.validation.preprocessors import YOLO26ValPreprocessor
 
 pytestmark = [pytest.mark.unit, pytest.mark.yolo26]
 
@@ -68,19 +74,33 @@ def test_detect_size_and_classes_from_tensors(size):
     assert LibreYOLO26.detect_nb_classes(sd) == 80
 
 
-def test_eval_forward_returns_one_to_one_predictions():
+@pytest.mark.parametrize(
+    ("end2end", "box", "cls"),
+    [(False, "one_to_many_box", "one_to_many_cls"), (True, "one_to_one_box", "one_to_one_cls")],
+)
+def test_eval_forward_decodes_the_selected_branch(end2end, box, cls):
+    torch.manual_seed(0)
     model = LibreYOLO26Model("n").eval()
+    x = torch.rand(1, 3, 320, 320)
     with torch.no_grad():
-        out = model(torch.zeros(1, 3, 320, 320))
+        out = model(x, end2end=end2end)
+        features = model.neck(*model.backbone(x))
+        expected = YOLO26Head.branch(features, getattr(model.head, box), getattr(model.head, cls))
     assert out["predictions"].shape == (1, 84, 40 * 40 + 20 * 20 + 10 * 10)
-    assert [tuple(r.shape) for r in out["raw_outputs"]] == [
-        (1, 84, 40, 40),
-        (1, 84, 20, 20),
-        (1, 84, 10, 10),
-    ]
+    for got, want in zip(out["raw_outputs"], expected):
+        torch.testing.assert_close(got, want)
+    torch.testing.assert_close(out["predictions"], YOLO26Head.decode(expected))
     model.head.export = True
     with torch.no_grad():
-        assert model(torch.zeros(1, 3, 320, 320)).shape == (1, 84, 2100)
+        assert model(x, end2end=end2end).shape == (1, 84, 2100)
+
+
+def test_branches_differ():
+    torch.manual_seed(0)
+    model = LibreYOLO26Model("n").eval()
+    x = torch.rand(1, 3, 64, 64)
+    with torch.no_grad():
+        assert not torch.equal(model(x)["predictions"], model(x, end2end=True)["predictions"])
 
 
 def test_training_forward_returns_both_branches():
@@ -201,3 +221,181 @@ def test_train_and_export_are_not_supported():
 def test_missing_weights_point_to_the_converter():
     with pytest.raises(FileNotFoundError, match="convert_yolo26_weights.py"):
         LibreYOLO26.get_download_url("LibreYOLO26n.pt")
+
+
+def test_port_constants_are_declared_on_the_class():
+    assert LibreYOLO26.__dict__["WEIGHT_EXT"] == ".pt"
+    assert LibreYOLO26.__dict__["TASK_INPUT_SIZES"] == {"detect": {s: 640 for s in YOLO26_SIZES}}
+
+
+# =============================================================================
+# Letterbox: the official predictor's and validator's placement rules
+# =============================================================================
+
+
+@pytest.mark.parametrize(
+    ("hw", "resized", "canvas", "pad"),
+    [
+        # 1194 * 640/1536 = 497.5 rounds to 498; the canvas stops at 512.
+        ((1194, 1536), (498, 640), (512, 640), (7, 0)),
+        # 333 * 1.28 = 426.24 -> 426, padded to 448 with the odd pixel right.
+        ((500, 333), (640, 426), (640, 448), (0, 11)),
+        ((640, 640), (640, 640), (640, 640), (0, 0)),
+    ],
+)
+def test_predict_letterbox_rounds_and_pads_to_the_next_stride(hw, resized, canvas, pad):
+    placement = Letterbox.fit(*hw, 640, stride=32)
+    assert (placement.resized, placement.canvas, placement.pad) == (resized, canvas, pad)
+    assert placement.ratio == (resized[0] / hw[0], resized[1] / hw[1])
+
+
+@pytest.mark.parametrize(
+    ("hw", "resized", "pad"),
+    [
+        ((259, 500), (332, 640), (154, 0)),  # 259 * 1.28 = 331.52 rounds up
+        ((281, 281), (640, 640), (0, 0)),  # 281 * 640/281 lands above 640: capped
+    ],
+)
+def test_val_letterbox_rounds_up_on_the_full_canvas(hw, resized, pad):
+    placement = YOLO26ValPreprocessor.letterbox(*hw, 640)
+    assert (placement.resized, placement.canvas, placement.pad) == (resized, (640, 640), pad)
+
+
+def test_letterbox_draws_the_resized_image_centered_on_gray():
+    image = np.full((50, 100, 3), 7, dtype=np.uint8)
+    canvas = Letterbox.fit(50, 100, 64).apply(image)
+    assert canvas.shape == (64, 64, 3)
+    assert (canvas[16:48] == 7).all()
+    assert (canvas[:16] == 114).all() and (canvas[48:] == 114).all()
+
+
+def test_letterbox_restore_maps_canvas_boxes_back_per_side():
+    placement = Letterbox.fit(234, 500, 640, stride=32)  # resized 300 x 640, pad 10 on top
+    (ratio_h, ratio_w), (top, left) = placement.ratio, placement.pad
+    original = torch.tensor([[10.0, 20.0, 400.0, 200.0]])
+    on_canvas = original * torch.tensor([ratio_w, ratio_h, ratio_w, ratio_h])
+    on_canvas += torch.tensor([left, top, left, top])
+    torch.testing.assert_close(placement.restore(on_canvas), original)
+
+
+def test_val_preprocessor_places_image_and_targets_on_one_canvas():
+    preproc = YOLO26ValPreprocessor(img_size=(640, 640))
+    bgr = np.zeros((259, 500, 3), dtype=np.uint8)
+    bgr[..., 0] = 200  # blue
+    targets = np.array([[50.0, 40.0, 150.0, 140.0, 3.0]], dtype=np.float32)
+    canvas, padded = preproc(bgr, targets, (640, 640))
+    assert canvas.shape == (3, 640, 640)
+    content = canvas[:, 154 : 154 + 332]
+    torch.testing.assert_close(torch.from_numpy(content[2]), torch.full((332, 640), 200 / 255))
+    np.testing.assert_allclose(canvas[:, :154], 114 / 255, rtol=1e-6)
+    ratio, off_x, off_y = preproc.letterbox_scale(259, 500, 640)
+    restored = (padded[0, :4] - [off_x, off_y, off_x, off_y]) / ratio
+    np.testing.assert_allclose(restored, targets[0, :4], rtol=1e-6)
+    assert padded[0, 4] == 3 and not padded[1:].any()
+
+
+# =============================================================================
+# Postprocess: NMS (one-to-many) and top-K (one-to-one)
+# =============================================================================
+
+
+def _decoded(rows):
+    """``(1, 4 + nc, A)`` from per-anchor ``(box, scores)`` rows."""
+    return torch.tensor([list(box) + list(scores) for box, scores in rows]).T.unsqueeze(0)
+
+
+# Anchors 0 and 1 overlap at IoU 90 / 110 = 0.82; anchor 2 lies elsewhere.
+_ROWS = [
+    ((0, 0, 10, 10), (0.9, 0.6)),
+    ((1, 0, 11, 10), (0.8, 0.1)),
+    ((50, 50, 60, 60), (0.25, 0.3)),
+]
+
+
+def test_nms_suppresses_overlaps_of_one_class_above_iou():
+    out = postprocess(_decoded(_ROWS), conf_thres=0.25, iou_thres=0.7)
+    # Anchor 1 is suppressed by anchor 0; anchor 2's best class is 1.
+    assert out["scores"].tolist() == pytest.approx([0.9, 0.3])
+    assert out["classes"].tolist() == [0, 1]
+    loose = postprocess(_decoded(_ROWS), conf_thres=0.25, iou_thres=0.9)
+    assert loose["num_detections"] == 3
+
+
+def _class_score_pairs(out) -> list:
+    return sorted((c, round(s, 4)) for c, s in zip(out["classes"].tolist(), out["scores"].tolist()))
+
+
+def test_nms_multi_label_lets_an_anchor_enter_once_per_class():
+    single = postprocess(_decoded(_ROWS), conf_thres=0.2, iou_thres=0.7)
+    multi = postprocess(_decoded(_ROWS), conf_thres=0.2, iou_thres=0.7, multi_label=True)
+    assert _class_score_pairs(single) == [(0, 0.9), (1, 0.3)]
+    # Anchor 0 also enters as class 1 (0.6); anchor 2 also as class 0 (0.25).
+    assert _class_score_pairs(multi) == [(0, 0.25), (0, 0.9), (1, 0.3), (1, 0.6)]
+
+
+def test_one_to_one_keeps_overlaps_and_the_top_pairs():
+    out = postprocess(_decoded(_ROWS), conf_thres=0.25, end2end=True, max_det=3)
+    assert out["scores"].tolist() == pytest.approx([0.9, 0.8, 0.6])
+    assert out["classes"].tolist() == [0, 0, 1]
+    torch.testing.assert_close(out["boxes"][2], torch.tensor([0.0, 0.0, 10.0, 10.0]))
+
+
+def test_postprocess_maps_boxes_through_the_letterbox_and_clips():
+    placement = Letterbox.fit(320, 640, 640, stride=32)  # ratio 1, pad 0
+    rows = [((-5, 10, 700, 50), (0.9,))]
+    out = postprocess(_decoded(rows), letterbox=placement, original_size=(640, 320))
+    torch.testing.assert_close(out["boxes"][0], torch.tensor([0.0, 10.0, 640.0, 50.0]))
+
+
+# =============================================================================
+# LibreYOLO26: the end2end switch and the official defaults
+# =============================================================================
+
+
+def _random_model(**kwargs) -> LibreYOLO26:
+    model = LibreYOLO26(size="n", device="cpu", **kwargs)
+    model.model.eval()
+    return model
+
+
+def _biased_model(**kwargs) -> LibreYOLO26:
+    """Random network whose one-to-one classes all fire and one-to-many ones never do."""
+    model = _random_model(**kwargs)
+    with torch.no_grad():
+        for towers, bias in ((model.model.head.one_to_one_cls, 10.0), (model.model.head.one_to_many_cls, -10.0)):
+            for tower in towers:
+                tower[2].weight.zero_()
+                tower[2].bias.fill_(bias)
+    return model
+
+
+def test_end2end_selects_the_one_to_one_branch():
+    image = Image.new("RGB", (320, 320))
+    assert len(_biased_model().predict(image).boxes) == 0
+    assert len(_biased_model(end2end=True).predict(image, max_det=7).boxes) == 7
+    model = _biased_model()
+    model.end2end = True
+    assert len(model.predict(image, max_det=7).boxes) == 7
+
+
+def test_end2end_must_be_a_bool():
+    with pytest.raises(TypeError, match="end2end"):
+        LibreYOLO26(size="n", device="cpu", end2end="yes")
+
+
+def test_predict_runs_on_the_smallest_stride_canvas():
+    model = _random_model()
+    shapes = []
+    model.model.register_forward_pre_hook(lambda mod, args: shapes.append(tuple(args[0].shape)))
+    model.predict(Image.new("RGB", (1536, 1194)))
+    assert shapes == [(1, 3, 512, 640)]
+
+
+def test_predict_defaults_to_the_official_nms_iou(monkeypatch):
+    # Two class-0 boxes at IoU 0.6: suppressed at the official 0.5, kept at 0.7.
+    rows = [((0, 0, 100, 100), (0.9,)), ((0, 25, 100, 125), (0.8,))]
+    model = _random_model(nb_classes=1)
+    monkeypatch.setattr(model, "_forward", lambda x: {"predictions": _decoded(rows)})
+    image = Image.new("RGB", (640, 640))
+    assert len(model.predict(image).boxes) == 1
+    assert len(model.predict(image, iou=0.7).boxes) == 2

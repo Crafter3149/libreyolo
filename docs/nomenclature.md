@@ -65,7 +65,7 @@ the `alexnet` / `deit` / `mobilenetv4` / `convnext` / `efficientnetv2` /
 | `yolo9`     | `LibreYOLO9`    | All-caps acronym + version digit |
 | `yolo9_e2e` | `LibreYOLO9E2E` | All-caps acronym + version + variant |
 | `yolo9_p2`  | `LibreYOLO9P2`  | All-caps acronym + version + variant (stride-4 small-object) |
-| `yolo26`    | `LibreYOLO26`   | All-caps acronym + version number (YOLO26, NMS-free) — inference-only |
+| `yolo26`    | `LibreYOLO26`   | All-caps acronym + version number (YOLO26) — inference-only |
 | `yolonas`   | `LibreYOLONAS`  | All-caps acronym (hyphen dropped from `YOLO-NAS`) |
 | `hrnet`     | `LibreHRNet`    | All-caps acronym (`HRNet`, High-Resolution Net); inference-only top-down pose |
 | `dekr`      | `LibreDEKR`     | All-caps acronym (`DEKR`, Disentangled Keypoint Regression); inference-only bottom-up pose |

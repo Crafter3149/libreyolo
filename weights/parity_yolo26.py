@@ -23,6 +23,9 @@ Inputs: the repository sample image (letterboxed to 640, centered, gray 114
 padding, RGB, 0-1) and one seeded uniform-noise tensor. TF32 is disabled on
 both sides so CUDA runs are plain FP32. Final detections are compared at the
 default predict confidence (0.25), boxes in input pixels.
+
+End-to-end ``predict()`` and ``val()`` parity, both head branches, is
+``weights/parity_yolo26_predict.py``.
 """
 
 from __future__ import annotations
@@ -129,7 +132,7 @@ def _final_detections(reference_rows: torch.Tensor, predictions: torch.Tensor, c
     """Compare the reference's rows above ``conf`` with LibreYOLO's postprocess output."""
     from libreyolo.postprocess.yolo26 import postprocess
 
-    ours = postprocess(predictions, conf_thres=conf, original_size=None, max_det=_MAX_DET)
+    ours = postprocess(predictions, conf_thres=conf, original_size=None, max_det=_MAX_DET, end2end=True)
     rows = reference_rows[0]
     rows = rows[rows[:, 4] > conf]
     result = {"n_ref": len(rows), "n_ours": int(ours["num_detections"])}
@@ -182,7 +185,7 @@ def compare(bundle_path: str, weights: str, tol: float, json_out: str | None) ->
         for name, ref in per_input.items():
             x = bundle["inputs"][name].to(device)
             with torch.no_grad():
-                out = net(x)
+                out = net(x, end2end=True)
             flat = torch.cat([level.flatten(2) for level in out["raw_outputs"]], dim=2).cpu()
             predictions = out["predictions"].cpu()
             row = {
