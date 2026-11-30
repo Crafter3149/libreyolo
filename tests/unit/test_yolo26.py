@@ -1,4 +1,4 @@
-"""Unit tests for LibreYOLO26 (YOLO26 detection, inference only).
+"""Unit tests for LibreYOLO26 (YOLO26 detection inference; training is test_yolo26_train.py).
 
 PR-gate safe: no real weights, no network. Numerical parity against the
 official checkpoints is ``weights/parity_yolo26.py`` (network) and
@@ -85,8 +85,7 @@ def test_detect_size_and_classes_from_tensors(size):
     [(False, "one_to_many_box", "one_to_many_cls"), (True, "one_to_one_box", "one_to_one_cls")],
 )
 def test_eval_forward_decodes_the_selected_branch(end2end, box, cls):
-    torch.manual_seed(0)
-    model = LibreYOLO26Model("n").eval()
+    model = _model_with_distinct_branches()
     x = torch.rand(1, 3, 320, 320)
     with torch.no_grad():
         out = model(x, end2end=end2end)
@@ -101,9 +100,19 @@ def test_eval_forward_decodes_the_selected_branch(end2end, box, cls):
         assert model(x, end2end=end2end).shape == (1, 84, 2100)
 
 
-def test_branches_differ():
+def _model_with_distinct_branches() -> LibreYOLO26Model:
+    """A random network whose one-to-one branch no longer equals the one-to-many
+    branch it is initialized from, as after training."""
     torch.manual_seed(0)
     model = LibreYOLO26Model("n").eval()
+    with torch.no_grad():
+        for p in model.head.one_to_one_cls.parameters():
+            p.add_(torch.randn_like(p) * 0.1)
+    return model
+
+
+def test_branches_differ():
+    model = _model_with_distinct_branches()
     x = torch.rand(1, 3, 64, 64)
     with torch.no_grad():
         assert not torch.equal(model(x)["predictions"], model(x, end2end=True)["predictions"])
@@ -216,12 +225,9 @@ def test_factory_autoconverts_an_official_state_dict(tmp_path):
     assert model.size == "n"
 
 
-def test_train_and_export_are_not_supported():
-    model = LibreYOLO26(size="n", device="cpu")
-    with pytest.raises(NotImplementedError, match="inference-only"):
-        model.train(data="coco8.yaml")
+def test_export_is_not_supported():
     with pytest.raises(NotImplementedError):
-        model.export(format="onnx")
+        LibreYOLO26(size="n", device="cpu").export(format="onnx")
 
 
 def test_missing_weights_point_to_the_converter():
@@ -353,6 +359,16 @@ def test_postprocess_maps_boxes_through_the_letterbox_and_clips():
     rows = [((-5, 10, 700, 50), (0.9,))]
     out = postprocess(_decoded(rows), letterbox=placement, original_size=(640, 320))
     torch.testing.assert_close(out["boxes"][0], torch.tensor([0.0, 10.0, 640.0, 50.0]))
+
+
+@pytest.mark.parametrize("end2end", [False, True])
+def test_half_precision_predictions_are_postprocessed_in_float32(end2end):
+    placement = Letterbox.fit(853, 1280, 640, stride=32)
+    half = _decoded([((300.3, 200.7, 600.9, 500.1), (0.9,)), ((10.2, 20.6, 90.4, 80.8), (0.6,))]).half()
+    kwargs = {"letterbox": placement, "original_size": (1280, 853), "end2end": end2end}
+    out, reference = postprocess(half, **kwargs), postprocess(half.float(), **kwargs)
+    assert out["boxes"].dtype == out["scores"].dtype == torch.float32
+    torch.testing.assert_close(out["boxes"], reference["boxes"], rtol=0, atol=0)
 
 
 # =============================================================================

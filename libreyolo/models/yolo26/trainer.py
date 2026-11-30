@@ -1,0 +1,280 @@
+"""YOLO26 trainer: the official YOLO26 training step on LibreYOLO's trainer.
+
+LibreYOLO's :class:`~libreyolo.training.trainer.BaseTrainer` provides the
+data pipeline, validation, checkpoints, resume and callbacks. This subclass
+supplies what YOLO26 training does differently:
+
+- the loss (:class:`~.loss.YOLO26Loss`) with the epoch's branch weights;
+- the optimizer: the ``auto`` rule, the parameter groups and MuSGD
+  (:mod:`.optim`), weight decay scaled to the nominal batch ``nbs``;
+- the step (:class:`StepSchedule`): gradients add up over ``nbs / batch``
+  batches (fewer while warming up) without normalization, each batch's loss
+  being its sum over images; the learning rate is set once per epoch from a
+  linear (or cosine) decay; during warmup every group's learning rate,
+  momentum and the accumulation count are interpolated per batch, bias groups
+  falling from ``warmup_bias_lr``; each optimizer step clips the gradient norm
+  to ``clip_max_norm`` and updates the EMA. Accumulated gradients carry over
+  epoch boundaries.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import logging
+import math
+import sys
+from dataclasses import dataclass
+from typing import Any
+
+import numpy as np
+import torch
+from torch import nn
+from tqdm import tqdm
+
+from ...data.augment.yolo9 import YOLO9MosaicMixupDataset, YOLO9TrainTransform
+from ...training.distributed import is_distributed, is_main_process
+from ...training.trainer import BaseTrainer
+from .config import YOLO26Config
+from .loss import LossGains, YOLO26Loss, progressive_weights
+from .optim import build_optimizer, choose_optimizer, nominal_iterations
+from .validator import YOLO26Validator
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class StepSchedule:
+    """Learning rate, momentum and gradient accumulation of every training batch.
+
+    Batch ``ni`` counts batches from the start of the run. Up to batch
+    ``warmup_iters`` the values are interpolated from their warmup start to
+    their regular value; after it, ``accumulate`` batches make one step and
+    group ``g`` trains at ``g["initial_lr"] * lr_factor(epoch)``.
+    """
+
+    epochs: int
+    warmup_iters: int
+    accumulate: int
+    lrf: float
+    cos: bool
+    warmup_bias_lr: float
+    warmup_momentum: float
+    momentum: float
+
+    @classmethod
+    def from_config(cls, config: YOLO26Config, batches_per_epoch: int) -> StepSchedule:
+        accumulate = max(round(config.nbs / config.batch), 1)
+        warmup_epochs = min(config.warmup_epochs, max(config.epochs - 1, 0))
+        return cls(
+            epochs=config.epochs,
+            warmup_iters=round(warmup_epochs * batches_per_epoch) if warmup_epochs > 0 else 0,
+            accumulate=min(accumulate, batches_per_epoch * config.epochs),
+            lrf=config.lrf,
+            cos=config.cos_lr,
+            warmup_bias_lr=config.warmup_bias_lr,
+            warmup_momentum=config.warmup_momentum,
+            momentum=config.momentum,
+        )
+
+    def lr_factor(self, epoch: int) -> float:
+        """Fraction of each group's initial learning rate in ``epoch``."""
+        if self.cos:
+            return max((1 - math.cos(epoch * math.pi / self.epochs)) / 2, 0) * (self.lrf - 1) + 1
+        return max(1 - epoch / self.epochs, 0) * (1.0 - self.lrf) + self.lrf
+
+    def in_warmup(self, ni: int) -> bool:
+        return bool(self.warmup_iters) and ni <= self.warmup_iters
+
+    def _ramp(self, ni: int, start: float, end: float) -> float:
+        return float(np.interp(ni, [0, self.warmup_iters], [start, end]))
+
+    def warmup_accumulate(self, ni: int) -> int:
+        return max(1, int(np.interp(ni, [0, self.warmup_iters], [1, self.accumulate]).round()))
+
+    def warmup_lr(self, ni: int, epoch: int, group: dict) -> float:
+        start = self.warmup_bias_lr if group["kind"] == "bias" else 0.0
+        return self._ramp(ni, start, group["initial_lr"] * self.lr_factor(epoch))
+
+    def warmup_momentum_at(self, ni: int) -> float:
+        return self._ramp(ni, self.warmup_momentum, self.momentum)
+
+
+class YOLO26Trainer(BaseTrainer):
+    """YOLO26 detection trainer."""
+
+    detection_validator_class = YOLO26Validator
+    validation_iou_thres = 0.7  # the official validator's NMS IoU
+
+    @classmethod
+    def _config_class(cls):
+        return YOLO26Config
+
+    def get_model_family(self) -> str:
+        return "yolo26"
+
+    def get_model_tag(self) -> str:
+        return f"YOLO26-{self.config.size}"
+
+    def on_setup(self):
+        self.criterion = YOLO26Loss(LossGains(box=self.config.box, cls=self.config.cls, l1=self.config.dfl))
+        self.branch_weights = progressive_weights(self.start_epoch, self.config.epochs)
+
+    def create_transforms(self):
+        transform = YOLO9TrainTransform(
+            max_labels=self.config.max_labels,
+            flip_prob=self.config.flip_prob,
+            vertical_flip_prob=self.config.flipud,
+            hsv_prob=self.config.hsv_prob,
+            letterbox_pad="center",
+        )
+        return transform, YOLO9MosaicMixupDataset
+
+    def _setup_optimizer(self) -> torch.optim.Optimizer:
+        config = self.config
+        choice = choose_optimizer(
+            config.optimizer,
+            config.lr0,
+            config.momentum,
+            num_classes=self.num_classes,
+            iterations=nominal_iterations(len(self.train_loader.dataset), config.batch, config.nbs, config.epochs),
+        )
+        if choice.auto:
+            # Recorded so a resumed run rebuilds the same optimizer.
+            config.optimizer, config.lr0, config.warmup_bias_lr = choice.name, choice.lr, 0.0
+        weight_decay = config.weight_decay * config.batch * self._accum_steps / config.nbs
+        head = self.model.head
+        optimizer = build_optimizer(
+            self.model,
+            choice,
+            weight_decay,
+            class_head=nn.ModuleList([head.one_to_many_cls, head.one_to_one_cls]),
+        )
+        if is_main_process():
+            sizes = ", ".join(f"{g['kind']}: {len(g['params'])}" for g in optimizer.param_groups if g["params"])
+            logger.info(
+                "Optimizer: %s (lr=%s, momentum=%s, weight decay=%g); groups %s",
+                choice.name, choice.lr, choice.momentum, weight_decay, sizes,
+            )
+        return optimizer
+
+    def create_scheduler(self, iters_per_epoch: int) -> StepSchedule:
+        schedule = StepSchedule.from_config(self.config, len(self.train_loader))
+        self._accumulate = schedule.accumulate
+        self._last_opt_step = -1
+        self.optimizer.zero_grad()
+        return schedule
+
+    def _initialize_scheduler_lr(self) -> None:
+        if self.optimizer is None or self.lr_scheduler is None:
+            return
+        self._set_epoch_lr(self.start_epoch)
+
+    def _set_epoch_lr(self, epoch: int) -> None:
+        factor = self.lr_scheduler.lr_factor(epoch)
+        for group in self.optimizer.param_groups:
+            group["lr"] = group["initial_lr"] * factor
+
+    def get_loss_components(self, outputs: dict) -> dict[str, float]:
+        stacked = torch.stack([outputs[name].reshape(()).float() for name in ("box", "cls", "l1")]).cpu()
+        return {name: float(value) for name, value in zip(("box", "cls", "l1"), stacked)}
+
+    def on_forward(self, imgs: torch.Tensor, targets: torch.Tensor, polygons=None) -> dict:
+        return self.criterion(self.model(imgs), targets, self.branch_weights)
+
+    def _optimizer_step(self) -> None:
+        if self.scaler is not None:
+            self.scaler.unscale_(self.optimizer)
+        max_norm = self._get_clip_max_norm()
+        if max_norm > 0:
+            torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=max_norm)
+        if self.scaler is not None:
+            self.scaler.step(self.optimizer)
+            self.scaler.update()
+        else:
+            self.optimizer.step()
+        self.optimizer.zero_grad()
+        if self.ema_model is not None:
+            self.ema_model.update(self.model)
+
+    def _train_epoch(self, epoch: int) -> tuple[float, dict[str, Any] | None, dict[str, float], dict[str, float]]:
+        self.model.train()
+        self._enforce_frozen_bn_eval()
+        if is_distributed() and hasattr(self.train_loader, "sampler"):
+            sampler = self.train_loader.sampler
+            if hasattr(sampler, "set_epoch"):
+                sampler.set_epoch(epoch)
+        schedule: StepSchedule = self.lr_scheduler
+        batches = len(self.train_loader)
+        self._set_epoch_lr(epoch)
+        self.branch_weights = progressive_weights(epoch, self.config.epochs)
+        # Each image's loss is summed, so data-parallel averaging needs the
+        # global batch back.
+        loss_scale = self.world_size if self.is_distributed else 1
+
+        pbar = tqdm(
+            self.train_loader,
+            desc=f"Epoch {epoch + 1}/{self.config.epochs}",
+            total=batches,
+            disable=not sys.stderr.isatty() or not is_main_process(),
+            file=sys.stderr,
+        )
+        prof = getattr(self, "_profiler", None)
+        loader = prof.wrap_loader(pbar) if prof is not None else pbar
+        total_loss, num_batches, component_sums = 0.0, 0, {}
+        for i, batch in enumerate(loader):
+            imgs, targets = batch[0], batch[1]
+            ni = i + batches * epoch
+            self.current_iter = ni
+            if schedule.in_warmup(ni):
+                self._accumulate = schedule.warmup_accumulate(ni)
+                for group in self.optimizer.param_groups:
+                    group["lr"] = schedule.warmup_lr(ni, epoch, group)
+                    if "momentum" in group:
+                        group["momentum"] = schedule.warmup_momentum_at(ni)
+
+            with self._prof_phase("to_device"):
+                imgs = imgs.to(self.device, non_blocking=True)
+                targets = targets.to(self.device, non_blocking=True)
+            precision = self._autocast_context() if self.scaler is not None else contextlib.nullcontext()
+            with self._prof_phase("forward"), precision:
+                outputs = self._forward_train(imgs, targets)
+                loss = outputs["total_loss"] * loss_scale
+            with self._prof_phase("backward"):
+                if self.scaler is not None:
+                    self.scaler.scale(loss).backward()
+                else:
+                    loss.backward()
+            if ni - self._last_opt_step >= self._accumulate:
+                with self._prof_phase("optimizer"):
+                    self._optimizer_step()
+                self._last_opt_step = ni
+
+            loss_val, components = self._training_loss_values(outputs, outputs["total_loss"])
+            total_loss += loss_val
+            num_batches += 1
+            for name, value in components.items():
+                component_sums[name] = component_sums.get(name, 0.0) + value
+            del outputs, loss
+            pbar.set_postfix(
+                {"loss": f"{loss_val:.4f}", **{k: f"{v:.4f}" for k, v in components.items()}}
+            )
+            if prof is not None:
+                prof.step()
+                if prof.finished:
+                    if getattr(self.config, "profile_then_stop", False):
+                        self._stop_training = True
+                        break
+                    self._profiler = prof = None
+
+        avg_loss = total_loss / max(num_batches, 1)
+        avg_components = {name: value / max(num_batches, 1) for name, value in component_sums.items()}
+        if is_main_process():
+            logger.info("Epoch %d - Average loss: %.4f", epoch + 1, avg_loss)
+        self._maybe_precise_bn(epoch)
+        val_metrics = None
+        if not getattr(self, "_stop_training", False) and self._should_validate_epoch(epoch):
+            val_metrics = self._validate_epoch(epoch)
+        return avg_loss, val_metrics, avg_components, self._current_lrs()
+
+
+__all__ = ["StepSchedule", "YOLO26Trainer"]

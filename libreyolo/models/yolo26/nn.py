@@ -12,6 +12,7 @@ normalization constants match the official ones.
 
 from __future__ import annotations
 
+import copy
 import math
 import platform
 from dataclasses import dataclass
@@ -298,8 +299,8 @@ class YOLO26Head(nn.Module):
 
     Each branch has, per pyramid level, a box tower emitting the four
     left/top/right/bottom distances from the cell center (in stride units, no
-    distribution) and a class tower emitting per-class logits. Training would
-    supervise both branches; inference decodes one of them: the one-to-many
+    distribution) and a class tower emitting per-class logits. Training
+    supervises both branches (:mod:`.loss`); inference decodes one of them: the one-to-many
     branch, whose predictions go through NMS, or with ``end2end`` the
     one-to-one branch, reduced by top-K selection instead
     (:mod:`libreyolo.postprocess.yolo26`).
@@ -320,8 +321,14 @@ class YOLO26Head(nn.Module):
         class_width = max(in_channels[0], min(num_classes, 100))
         self.one_to_many_box = _box_towers(in_channels, box_width)
         self.one_to_many_cls = _class_towers(in_channels, class_width, num_classes)
-        self.one_to_one_box = _box_towers(in_channels, box_width)
-        self.one_to_one_cls = _class_towers(in_channels, class_width, num_classes)
+        # Initial output biases as the official init sets them: box distances
+        # of 2 strides, and class logits for ~5 objects per 640 image per level.
+        for box, cls, stride in zip(self.one_to_many_box, self.one_to_many_cls, STRIDES):
+            nn.init.constant_(box[-1].bias, 2.0)
+            nn.init.constant_(cls[-1].bias, math.log(5 / num_classes / (640 / stride) ** 2))
+        # The one-to-one branch starts as a copy of the one-to-many branch.
+        self.one_to_one_box = copy.deepcopy(self.one_to_many_box)
+        self.one_to_one_cls = copy.deepcopy(self.one_to_many_cls)
 
     @staticmethod
     def branch(features: Sequence[Tensor], box: nn.ModuleList, cls: nn.ModuleList) -> List[Tensor]:

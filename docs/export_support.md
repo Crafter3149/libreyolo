@@ -2655,19 +2655,19 @@ These converter paths are callable with the recorded validation context.
 - `yolo2` / `detect` / `ncnn`: The public-domain trained checkpoint exports through PNNX 20260526, but NCNN 20260526 on Windows terminates the runtime with a native integer divide-by-zero during output extraction.
 - `yolo2` / `detect` / `tflite`: LiteRT 2.1.2 cannot prepare the onnx2tf 2.6.7 artifact because a RESHAPE maps 4,225 input elements to one output element.
 - `yolo2` / `detect` / `coreml`: This family and task are not covered by the family-aware CoreML wrapper.
-- `yolo26` / `detect` / `onnx`: YOLO26 is inference-only in PyTorch; no export path or runtime parity exists yet.
-- `yolo26` / `detect` / `torchscript`: YOLO26 is inference-only in PyTorch; no export path or runtime parity exists yet.
-- `yolo26` / `detect` / `executorch`: YOLO26 is inference-only in PyTorch; no export path or runtime parity exists yet.
-- `yolo26` / `detect` / `tensorrt`: YOLO26 is inference-only in PyTorch; no export path or runtime parity exists yet.
-- `yolo26` / `detect` / `openvino`: YOLO26 is inference-only in PyTorch; no export path or runtime parity exists yet.
-- `yolo26` / `detect` / `paddle`: YOLO26 is inference-only in PyTorch; no export path or runtime parity exists yet.
-- `yolo26` / `detect` / `mnn`: YOLO26 is inference-only in PyTorch; no export path or runtime parity exists yet.
-- `yolo26` / `detect` / `rknn`: YOLO26 is inference-only in PyTorch; no export path or runtime parity exists yet.
-- `yolo26` / `detect` / `axelera`: YOLO26 is inference-only in PyTorch; no export path or runtime parity exists yet.
-- `yolo26` / `detect` / `ncnn`: YOLO26 is inference-only in PyTorch; no export path or runtime parity exists yet.
-- `yolo26` / `detect` / `tflite`: YOLO26 is inference-only in PyTorch; no export path or runtime parity exists yet.
-- `yolo26` / `detect` / `coreml`: YOLO26 is inference-only in PyTorch; no export path or runtime parity exists yet.
-- `yolo26` / `detect` / `coreai`: YOLO26 is inference-only in PyTorch; no export path or runtime parity exists yet.
+- `yolo26` / `detect` / `onnx`: YOLO26 has no export path or runtime parity yet.
+- `yolo26` / `detect` / `torchscript`: YOLO26 has no export path or runtime parity yet.
+- `yolo26` / `detect` / `executorch`: YOLO26 has no export path or runtime parity yet.
+- `yolo26` / `detect` / `tensorrt`: YOLO26 has no export path or runtime parity yet.
+- `yolo26` / `detect` / `openvino`: YOLO26 has no export path or runtime parity yet.
+- `yolo26` / `detect` / `paddle`: YOLO26 has no export path or runtime parity yet.
+- `yolo26` / `detect` / `mnn`: YOLO26 has no export path or runtime parity yet.
+- `yolo26` / `detect` / `rknn`: YOLO26 has no export path or runtime parity yet.
+- `yolo26` / `detect` / `axelera`: YOLO26 has no export path or runtime parity yet.
+- `yolo26` / `detect` / `ncnn`: YOLO26 has no export path or runtime parity yet.
+- `yolo26` / `detect` / `tflite`: YOLO26 has no export path or runtime parity yet.
+- `yolo26` / `detect` / `coreml`: YOLO26 has no export path or runtime parity yet.
+- `yolo26` / `detect` / `coreai`: YOLO26 has no export path or runtime parity yet.
 - `yolo3` / `detect` / `paddle`: This family and task have not been validated through the ONNX-to-Paddle conversion path.
 - `yolo3` / `detect` / `mnn`: MNN v1 has no implemented runtime contract for this family and task.
 - `yolo3` / `detect` / `rknn`: RKNN v1 is limited to the exact simulator-tested detection variants: YOLO9-t, YOLO9-E2E-t, YOLO-NAS-s, and PicoDet-s on RK3588.

@@ -3340,7 +3340,7 @@
     "export_override": "blocked",
     "optional_extra": null,
     "available": true,
-    "group": "g3"
+    "group": "g2"
   },
   "yolo3": {
     "class": "libreyolo.models.yolo3.model.LibreYOLO3",
