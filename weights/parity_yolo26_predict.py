@@ -320,8 +320,12 @@ def libre_val(weights: str, data: str, out_dir: str, end2end: bool, batch: int |
     metrics = model.val(**kwargs)
     run = out / "run"
     shutil.copy(run / "predictions.json", out / "predictions.json")
+    import yaml
+
+    config = yaml.safe_load((run / "config.yaml").read_text())
+    names = ("batch_size", "imgsz", "conf_thres", "iou_thres", "max_det", "half", "device")
     summary = {
-        "settings": {**kwargs, "end2end": end2end},
+        "settings": {**kwargs, "end2end": end2end, **{k: config.get(k) for k in names}},
         "own_metrics": {k: float(v) for k, v in metrics.items() if k in ("metrics/mAP50-95", "metrics/mAP50")},
     }
     (out / "summary.json").write_text(json.dumps(summary, indent=1))
