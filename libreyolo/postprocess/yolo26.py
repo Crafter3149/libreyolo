@@ -94,7 +94,7 @@ def postprocess(
         score order.
     """
     # Selection and restoring run in float32 after half-precision inference
-    # too: in float16 they cost 0.013 mAP50-95 on coco128.
+    # too: in float16 they cost 0.012 to 0.015 mAP50-95 on coco128.
     predictions = (output["predictions"] if isinstance(output, Mapping) else output).float()
     if predictions.dim() == 3:
         predictions = predictions[0]
