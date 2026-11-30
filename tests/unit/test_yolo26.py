@@ -33,7 +33,7 @@ from libreyolo.models.yolo26.nn import (
     official_memory_format,
 )
 from libreyolo.postprocess.yolo26 import postprocess
-from libreyolo.preprocess.yolo26 import Letterbox
+from libreyolo.preprocess.yolo26 import Letterbox, ValBatch, val_batches, val_letterbox
 from libreyolo.utils.serialization import build_class_names, wrap_libreyolo_checkpoint
 from libreyolo.validation.preprocessors import YOLO26ValPreprocessor
 
@@ -263,7 +263,7 @@ def test_predict_letterbox_rounds_and_pads_to_the_next_stride(hw, resized, canva
     ],
 )
 def test_val_letterbox_rounds_up_on_the_full_canvas(hw, resized, pad):
-    placement = YOLO26ValPreprocessor.letterbox(*hw, 640)
+    placement = val_letterbox(*hw, 640)
     assert (placement.resized, placement.canvas, placement.pad) == (resized, (640, 640), pad)
 
 
@@ -284,20 +284,22 @@ def test_letterbox_restore_maps_canvas_boxes_back_per_side():
     torch.testing.assert_close(placement.restore(on_canvas), original)
 
 
-def test_val_preprocessor_places_image_and_targets_on_one_canvas():
+def test_val_preprocessor_draws_rgb_on_the_canvas_and_keeps_targets_in_original_pixels():
     preproc = YOLO26ValPreprocessor(img_size=(640, 640))
     bgr = np.zeros((259, 500, 3), dtype=np.uint8)
     bgr[..., 0] = 200  # blue
     targets = np.array([[50.0, 40.0, 150.0, 140.0, 3.0]], dtype=np.float32)
-    canvas, padded = preproc(bgr, targets, (640, 640))
-    assert canvas.shape == (3, 640, 640)
-    content = canvas[:, 154 : 154 + 332]
-    torch.testing.assert_close(torch.from_numpy(content[2]), torch.full((332, 640), 200 / 255))
-    np.testing.assert_allclose(canvas[:, :154], 114 / 255, rtol=1e-6)
-    ratio, off_x, off_y = preproc.letterbox_scale(259, 500, 640)
-    restored = (padded[0, :4] - [off_x, off_y, off_x, off_y]) / ratio
-    np.testing.assert_allclose(restored, targets[0, :4], rtol=1e-6)
-    assert padded[0, 4] == 3 and not padded[1:].any()
+    for canvas, padded, top, left in (
+        (*preproc(bgr, targets, (640, 640)), 154, 0),
+        (*preproc.draw(bgr, targets, val_letterbox(259, 500, 640, canvas=(352, 672))), 10, 16),
+    ):
+        content = canvas[:, top : top + 332, left : left + 640]
+        torch.testing.assert_close(torch.from_numpy(content[2]), torch.full((332, 640), 200 / 255))
+        np.testing.assert_allclose(canvas[:, :top], 114 / 255, rtol=1e-6)
+        ratio, off_x, off_y = preproc.letterbox_scale(259, 500, 640)
+        restored = (padded[0, :4] - [off_x, off_y, off_x, off_y]) / ratio
+        np.testing.assert_array_equal(restored, targets[0, :4])
+        assert padded[0, 4] == 3 and not padded[1:].any()
 
 
 # =============================================================================
@@ -524,3 +526,120 @@ def test_fused_network_takes_the_official_memory_layout(monkeypatch, device, mac
     monkeypatch.setattr(yolo26_nn.torch.backends.mkldnn, "is_available", lambda: mkldnn)
     expected = torch.channels_last if channels_last else torch.contiguous_format
     assert official_memory_format(torch.device(device)) == expected
+
+
+# =============================================================================
+# Validation batches: the official validator's per-batch canvases
+# =============================================================================
+
+
+def test_val_batches_sort_by_aspect_and_give_each_batch_its_canvas():
+    # Aspect ratios (height / width): 0.75, 1.0, 0.492, 1.499, 1.333.
+    sizes = [(480, 640), (500, 500), (315, 640), (640, 427), (640, 480)]
+    batches = val_batches(sizes, 2, 640)
+    assert [batch.indices for batch in batches] == [(2, 0), (1, 4), (3,)]
+    # Wide batch: ceil(0.75 * 20 + 0.5) = 16 strides high, ceil(20.5) = 21 wide.
+    # Mixed batch: the 21-stride square. Tall batch: ceil(20 / 1.499 + 0.5) = 14 wide.
+    assert [batch.canvas for batch in batches] == [(512, 672), (672, 672), (672, 448)]
+
+
+def test_val_batches_place_each_image_centered_on_its_batch_canvas():
+    # The official validator's record for 000000001490.jpg (315 x 640) in a
+    # batch drawn on 448 x 672: content rows 66..381, columns 16..656.
+    placement = val_letterbox(315, 640, 640, canvas=(448, 672))
+    assert (placement.resized, placement.pad, placement.ratio) == ((315, 640), (66, 16), (1.0, 1.0))
+    # Alone in a batch it gets ceil(315 / 640 * 20 + 0.5) = 11 strides of height.
+    (batch,) = val_batches([(315, 640)], 1, 640)
+    assert (batch.canvas, batch.letterboxes[0].pad) == ((352, 672), (18, 16))
+    (batch,) = val_batches([(259, 500)], 1, 640)
+    assert batch.letterboxes[0].resized == (332, 640)  # 259 * 1.28 = 331.52 rounds up
+
+
+def test_val_batches_follow_the_paths_not_the_dataset_order():
+    # Ties in aspect ratio: the order depends on how the images are listed
+    # before the (unstable) sort, which the paths fix, not the dataset order.
+    sizes = [(480, 640)] * 20 + [(240, 640)] * 20
+    paths = [f"{i:03d}.jpg" for i in range(40)]
+    shuffled = list(np.random.default_rng(0).permutation(40))
+
+    def path_order(sizes, paths):
+        return [paths[i] for batch in val_batches(sizes, 16, 640, paths=paths) for i in batch.indices]
+
+    assert path_order(sizes, paths) == path_order([sizes[i] for i in shuffled], [paths[i] for i in shuffled])
+
+
+def test_val_batches_without_rect_keep_order_on_the_square():
+    sizes = [(480, 640), (640, 427), (315, 640)]
+    batches = val_batches(sizes, 2, 640, rect=False)
+    assert [batch.indices for batch in batches] == [(0, 1), (2,)]
+    assert {batch.canvas for batch in batches} == {(640, 640)}
+    assert batches[1].letterboxes[0].pad == (162, 0)  # (640 - 315) // 2
+
+
+def test_a_batch_holds_one_canvas_and_one_placement_per_image():
+    a, b = val_letterbox(480, 640, 640), val_letterbox(480, 640, 640, canvas=(512, 672))
+    with pytest.raises(ValueError, match="same canvas"):
+        ValBatch((0, 1), (a, b))
+    with pytest.raises(ValueError, match="one placement per image"):
+        ValBatch((0, 1), (a,))
+    with pytest.raises(ValueError, match="cannot hold"):
+        val_letterbox(480, 640, 640, canvas=(448, 640))
+    with pytest.raises(ValueError, match="placement is for"):
+        a.apply(np.zeros((481, 640, 3), dtype=np.uint8))
+
+
+def _yolo_val_split(root, sizes):
+    """A YOLO-format val split: one flat gray image per size, each holding one class-0 box."""
+    import cv2
+
+    images, labels = root / "images" / "val", root / "labels" / "val"
+    images.mkdir(parents=True)
+    labels.mkdir(parents=True)
+    for i, (height, width) in enumerate(sizes):
+        cv2.imwrite(str(images / f"{i}.png"), np.full((height, width, 3), 30 + 40 * i, np.uint8))
+        (labels / f"{i}.txt").write_text("0 0.5 0.5 0.5 0.5\n")
+    data = root / "data.yaml"
+    data.write_text(f"path: {root.as_posix()}\nval: images/val\nnames:\n  0: thing\n")
+    return data
+
+
+def _box_on_drawn_content(images):
+    """Detections at the label box of each image, located from the drawn pixels alone."""
+    content = (images - 114 / 255).abs().amax(dim=1) > 1e-3  # (B, H, W)
+    rows, cols = content.any(dim=2), content.any(dim=1)
+    boxes = []
+    for r, c in zip(rows, cols):
+        top, bottom = r.nonzero()[[0, -1]].flatten().tolist()
+        left, right = c.nonzero()[[0, -1]].flatten().tolist()
+        h, w = bottom + 1 - top, right + 1 - left
+        boxes.append([left + w / 4, top + h / 4, left + 3 * w / 4, top + 3 * h / 4, 0.9])
+    return torch.tensor(boxes).unsqueeze(-1)  # (B, 4 + 1 class, 1 anchor)
+
+
+@pytest.mark.parametrize(
+    ("rect", "canvases"),
+    [(True, [(512, 672), (672, 672)]), (False, [(640, 640), (640, 640)])],
+)
+def test_val_draws_each_batch_on_its_canvas_and_restores_through_it(tmp_path, monkeypatch, rect, canvases):
+    # Aspects 0.75, 0.492, 1.499, 1.0: batches (1, 0) all wide and (3, 2) mixed.
+    data = _yolo_val_split(tmp_path / "data", [(480, 640), (315, 640), (640, 427), (500, 500)])
+    model = _random_model(nb_classes=1)
+    ran = []
+
+    def forward(images):
+        if images.any():  # skip the validator's all-zero warmup passes
+            ran.append(tuple(images.shape[-2:]))
+        return {"predictions": _box_on_drawn_content(images)}
+
+    monkeypatch.setattr(model, "_forward", forward)
+    metrics = model.val(
+        data=str(data), batch=2, workers=0, rect=rect, verbose=False,
+        project=str(tmp_path / "runs"), name="val",
+    )
+    assert ran == canvases
+    assert metrics["metrics/mAP50-95"] > 0.99
+
+
+def test_val_rect_must_be_a_bool(tmp_path):
+    with pytest.raises(TypeError, match="rect"):
+        _random_model().val(data=str(tmp_path / "data.yaml"), rect="no")

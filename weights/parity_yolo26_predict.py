@@ -56,8 +56,12 @@ val(), COCO val2017 (``--data`` is a dataset yaml whose ``path`` holds
    ``--rect false`` / ``--batch`` are given) and writes its COCO predictions
    JSON, its own metrics, the BatchNorm count and layout of the network
    that ran, and each batch's canvas and image files (``batches.json``).
-4. ``libre-val`` runs ``LibreYOLO26.val()`` with its defaults and writes the
-   same files.
+4. ``libre-val`` runs ``LibreYOLO26.val()`` with its defaults (``--rect
+   false`` for the square canvas) and writes the same files.
+   ``compare-batches`` compares two ``batches.json``: the canvas of every
+   batch, the images each batch holds and their order. An image at another
+   position counts as equal only when it swapped with one of the same aspect
+   ratio (the official sort is not stable).
 5. ``score`` scores any number of predictions JSON files with one
    pycocotools call each against the same annotations, so the evaluator is
    not a difference.
@@ -530,19 +534,38 @@ def compare_raw(ref_path: str, weights: str) -> int:
     return 0 if ok else 1
 
 
-def libre_val(weights: str, data: str, out_dir: str, end2end: bool, batch: int | None) -> None:
+def libre_val(weights: str, data: str, out_dir: str, end2end: bool, batch: int | None, rect: bool) -> None:
     import shutil
 
     from _conversion_utils import add_repo_root_to_path
 
     add_repo_root_to_path()
     from libreyolo import LibreYOLO
+    from libreyolo.models.yolo26.validator import YOLO26Validator
 
     _fp32_only()
     model = LibreYOLO(weights, device="cuda" if torch.cuda.is_available() else "cpu")
     model.end2end = end2end
+    batches: list = []
+    networks: list = []
+    postprocess = YOLO26Validator._postprocess_predictions
+
+    def recording(validator, preds, b):
+        images, _, _, img_ids = b
+        # The files the batch holds, by the ids its items carry (COCO ids for a COCO dataset).
+        source = validator.dataloader.dataset.dataset
+        files = [
+            source.coco.imgs[int(i)]["file_name"] if hasattr(source, "coco") else Path(source.img_files[int(i)]).name
+            for i in img_ids
+        ]
+        batches.append({"canvas": list(images.shape[-2:]), "files": files})
+        if not networks:
+            networks.append(_network_record(model.inference_network()))
+        return postprocess(validator, preds, b)
+
+    YOLO26Validator._postprocess_predictions = recording
     out = Path(out_dir)
-    kwargs = {"data": data, "save_json": True, "plots": False, "workers": 2, "project": str(out), "name": "run", "exist_ok": True}
+    kwargs = {"data": data, "save_json": True, "plots": False, "workers": 2, "project": str(out), "name": "run", "exist_ok": True, "rect": rect}
     if batch is not None:
         kwargs["batch"] = batch
     metrics = model.val(**kwargs)
@@ -553,11 +576,39 @@ def libre_val(weights: str, data: str, out_dir: str, end2end: bool, batch: int |
     config = yaml.safe_load((run / "config.yaml").read_text())
     names = ("batch_size", "imgsz", "conf_thres", "iou_thres", "max_det", "half", "device")
     summary = {
-        "settings": {**kwargs, "end2end": end2end, **{k: config.get(k) for k in names}},
+        "settings": {**kwargs, "end2end": end2end, "fuse": model.fuse, **{k: config.get(k) for k in names}},
+        "network": networks[0],
         "own_metrics": {k: float(v) for k, v in metrics.items() if k in ("metrics/mAP50-95", "metrics/mAP50")},
     }
     (out / "summary.json").write_text(json.dumps(summary, indent=1))
+    (out / "batches.json").write_text(json.dumps(batches))
     print(json.dumps(summary))
+    print(f"{len(batches)} batches, canvases {sorted({tuple(b['canvas']) for b in batches})}")
+
+
+def compare_batches(ref_path: str, ours_path: str, annotations: str) -> int:
+    """Per-batch canvases and image order of two val runs (batches.json of each side)."""
+    ref, ours = json.loads(Path(ref_path).read_text()), json.loads(Path(ours_path).read_text())
+    sizes = {im["file_name"]: (im["height"], im["width"]) for im in json.loads(Path(annotations).read_text())["images"]}
+    aspect = lambda name: sizes[name][0] / sizes[name][1]  # noqa: E731
+    pairs = list(zip(ref, ours))
+    canvases = sum(r["canvas"] == o["canvas"] for r, o in pairs)
+    members = sum(sorted(r["files"]) == sorted(o["files"]) for r, o in pairs)
+    order_ref = [f for r in ref for f in r["files"]]
+    order_ours = [f for o in ours for f in o["files"]]
+    moved = [(i, a, b) for i, (a, b) in enumerate(zip(order_ref, order_ours)) if a != b]
+    ties = sum(aspect(a) == aspect(b) for _, a, b in moved)
+    print("| batches ref / ours | canvas equal | same images | images ref / ours | same position | moved, same aspect |")
+    print("|---|---|---|---|---|---|")
+    print(
+        f"| {len(ref)} / {len(ours)} | {canvases} | {members} | {len(order_ref)} / {len(order_ours)} | "
+        f"{len(order_ref) - len(moved)} | {len(moved)}, {ties} |"
+    )
+    for i, a, b in moved[:10]:
+        print(f"    position {i}: ref {a} ({aspect(a):.6f}) ours {b} ({aspect(b):.6f})")
+    ok = len(ref) == len(ours) and canvases == len(ref) and members == len(ref) and ties == len(moved)
+    print("BATCHES EQUAL" if ok else "BATCHES DIFFER")
+    return 0 if ok else 1
 
 
 def score(annotations: str, predictions: list[str]) -> None:
@@ -582,7 +633,7 @@ def score(annotations: str, predictions: list[str]) -> None:
             ev.evaluate()
             ev.accumulate()
             ev.summarize()
-        print(f"| {path} | {len(dets)} | {ev.stats[0]:.5f} | {ev.stats[1]:.5f} |")
+        print(f"| {path} | {len(dets)} | {ev.stats[0]:.6f} | {ev.stats[1]:.6f} |")
 
 
 def _bool(text: str) -> bool:
@@ -626,6 +677,11 @@ def main() -> int:
     p.add_argument("--out", required=True)
     p.add_argument("--end2end", type=_bool, default=False)
     p.add_argument("--batch", type=int, default=None)
+    p.add_argument("--rect", type=_bool, default=True)
+    p = steps.add_parser("compare-batches", help="per-batch canvases and image order of two val runs")
+    p.add_argument("--ref", required=True, help="batches.json of the reference run")
+    p.add_argument("--ours", required=True, help="batches.json of the LibreYOLO26 run")
+    p.add_argument("--annotations", required=True)
     p = steps.add_parser("score", help="score predictions JSON files with one pycocotools call each")
     p.add_argument("--annotations", required=True)
     p.add_argument("predictions", nargs="+")
@@ -641,7 +697,9 @@ def main() -> int:
     elif args.step == "compare-raw":
         return compare_raw(args.ref, args.weights)
     elif args.step == "libre-val":
-        libre_val(args.weights, args.data, args.out, args.end2end, args.batch)
+        libre_val(args.weights, args.data, args.out, args.end2end, args.batch, args.rect)
+    elif args.step == "compare-batches":
+        return compare_batches(args.ref, args.ours, args.annotations)
     else:
         score(args.annotations, args.predictions)
     return 0

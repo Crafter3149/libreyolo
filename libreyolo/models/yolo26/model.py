@@ -9,8 +9,9 @@ without NMS (the official ``predict(nms=False)``). ``fuse=False`` runs the
 loaded network as it is. Inference only; ``train()`` and ``export()`` raise.
 
 Input: RGB 0-1, centered letterbox with gray (114) padding and the official
-rounding; prediction pads only to the next multiple of 32
-(:mod:`libreyolo.preprocess.yolo26`). Sizes: n / s / m / l / x, all at 640.
+rounding; prediction pads only to the next multiple of 32, validation gives
+each batch of images its own canvas (:mod:`libreyolo.preprocess.yolo26`).
+Sizes: n / s / m / l / x, all at 640.
 
 LibreYOLO publishes no YOLO26 weights. Convert an official checkpoint with
 ``weights/convert_yolo26_weights.py`` and load the result by path.
@@ -19,6 +20,7 @@ LibreYOLO publishes no YOLO26 weights. Convert an official checkpoint with
 from __future__ import annotations
 
 import re
+from functools import partial
 from itertools import chain
 from typing import Any, Dict, Optional, Tuple
 
@@ -32,6 +34,7 @@ from ...utils.image_loader import ImageInput
 from ...validation.preprocessors import YOLO26ValPreprocessor
 from ..base import BaseModel
 from .nn import STRIDES, YOLO26_SIZES, LibreYOLO26Model, fused_network
+from .validator import YOLO26Validator
 
 _STEM_KEY = "backbone.stem.conv.weight"
 _STAGE1_BLOCK_KEY_RE = re.compile(r"backbone\.stage1\.m\.\d+\.cv1\.conv\.weight")
@@ -83,6 +86,7 @@ class LibreYOLO26(BaseModel):
     DEFAULT_TASK = "detect"
     TRAIN_CONFIG = None
     val_preprocessor_class = YOLO26ValPreprocessor
+    validator_class = YOLO26Validator
     # P5 maps are concatenated with upsampled ones: sides must be multiples of 32.
     IMGSZ_STRIDE = 32
     UNPUBLISHED_WEIGHTS = {f"LibreYOLO26{size}": _UNPUBLISHED_REASON for size in YOLO26_SIZES}
@@ -167,9 +171,19 @@ class LibreYOLO26(BaseModel):
         conf: float = 0.001,
         iou: float = VAL_IOU,
         *args,
+        rect: bool = True,
         **kwargs,
     ) -> Dict:
-        """:meth:`BaseModel.val` with the official validator's NMS IoU (0.7) as default."""
+        """:meth:`BaseModel.val` with the official validator's defaults.
+
+        NMS IoU 0.7, and with ``rect`` the official batches: images sorted by
+        aspect ratio, each batch on its own stride-aligned canvas
+        (:class:`~.validator.YOLO26Validator`). ``rect=False`` puts every
+        image on the ``imgsz`` square, in dataset order.
+        """
+        if not isinstance(rect, bool):
+            raise TypeError(f"rect must be True or False, got {rect!r}")
+        self.validator_class = partial(YOLO26Validator, rect=rect)
         return super().val(data, batch, imgsz, conf, iou, *args, **kwargs)
 
     def _init_model(self) -> nn.Module:
@@ -246,30 +260,30 @@ class LibreYOLO26(BaseModel):
         iou_thres: float,
         original_size: Tuple[int, int],
         max_det: int = 300,
+        *,
+        ratio: Letterbox,
+        multi_label: bool = False,
         **kwargs,
     ) -> Dict:
-        # Every predict path hands back the Letterbox of _preprocess. The
-        # validator passes only the canvas size: its preprocessor drew the
-        # canvas with YOLO26ValPreprocessor.letterbox, and as the official
-        # validator does, an anchor enters NMS once per class above conf.
-        letterbox = kwargs.get("ratio")
-        validating = not isinstance(letterbox, Letterbox)
-        if validating:
-            letterbox = None
-            if original_size is not None:
-                width, height = original_size
-                letterbox = self.val_preprocessor_class.letterbox(
-                    height, width, kwargs.get("input_size", self._get_input_size())
-                )
+        """Detections in original-image pixels.
+
+        ``ratio`` is the :class:`Letterbox` the input was drawn with: the
+        predict paths hand back the one :meth:`_preprocess` returned, the
+        validator the one of the image's batch. ``multi_label`` lets an
+        anchor enter NMS once per class above ``conf_thres``, as the official
+        validator does; the official predictor keeps one class per anchor.
+        """
+        if not isinstance(ratio, Letterbox):
+            raise TypeError(f"ratio must be the Letterbox the input was drawn with, got {type(ratio).__name__}")
         return postprocess(
             output,
             conf_thres=conf_thres,
             iou_thres=iou_thres,
-            letterbox=letterbox,
+            letterbox=ratio,
             original_size=original_size,
             max_det=max_det,
             end2end=self.end2end,
-            multi_label=validating,
+            multi_label=multi_label,
         )
 
     # =====================================================================
