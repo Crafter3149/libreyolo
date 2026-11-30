@@ -206,6 +206,10 @@ class BaseTrainer(ABC):
 
     best_metric_key: str = "metrics/mAP50-95"
     artifact_model_families: Tuple[str, ...] = ()
+    # Validation during training of the detect task: the validator class
+    # (None: DetectionValidator) and its NMS IoU threshold.
+    detection_validator_class: Optional[type] = None
+    validation_iou_thres: float = 0.65
     # Whether this family supports ``lora=True`` fine-tuning. Overridden to True
     # by trainers with LoRA-amenable (transformer/nn.Linear) backbones.
     supports_lora: bool = False
@@ -3226,7 +3230,7 @@ class BaseTrainer(ABC):
                 batch_size=max(1, self.config.batch // max(getattr(self, "world_size", 1), 1)),
                 imgsz=self.config.imgsz,
                 conf_thres=0.001,
-                iou_thres=0.65,
+                iou_thres=self.validation_iou_thres,
                 max_det=getattr(self.config, "max_det", 300),
                 eval_max_det=getattr(self.config, "eval_max_det", None),
                 faster_coco_eval=getattr(self.config, "faster_coco_eval", False),
@@ -3276,7 +3280,7 @@ class BaseTrainer(ABC):
                 elif task == "point":
                     validator_cls = PointValidator
                 else:
-                    validator_cls = DetectionValidator
+                    validator_cls = self.detection_validator_class or DetectionValidator
                 # One validator instance for the whole run, so the dataset,
                 # dataloader workers, pinned buffers and parsed ground truth
                 # survive between epochs instead of being rebuilt ~100 times.

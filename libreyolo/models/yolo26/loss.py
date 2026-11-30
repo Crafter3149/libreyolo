@@ -302,7 +302,6 @@ class YOLO26Loss:
     """Two-branch YOLO26 training loss.
 
     Args:
-        num_classes: Classes the head predicts.
         gains: Weights of the box, class and L1 terms.
 
     Call it with the training forward's ``{"one_to_many": raw, "one_to_one":
@@ -316,8 +315,7 @@ class YOLO26Loss:
 
     SPECS: ClassVar[dict[str, AssignerSpec]] = {"one_to_many": ONE_TO_MANY, "one_to_one": ONE_TO_ONE}
 
-    def __init__(self, num_classes: int, gains: LossGains = LossGains()):
-        self.num_classes = num_classes
+    def __init__(self, gains: LossGains = LossGains()):
         self.gains = gains
 
     def __call__(self, outputs: dict[str, Sequence[Tensor]], targets: Tensor, weights: BranchWeights) -> dict:

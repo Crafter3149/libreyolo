@@ -1,4 +1,4 @@
-"""Unit tests for LibreYOLO26 (YOLO26 detection, inference only).
+"""Unit tests for LibreYOLO26 (YOLO26 detection inference; training is test_yolo26_train.py).
 
 PR-gate safe: no real weights, no network. Numerical parity against the
 official checkpoints is ``weights/parity_yolo26.py`` (network) and
@@ -225,12 +225,9 @@ def test_factory_autoconverts_an_official_state_dict(tmp_path):
     assert model.size == "n"
 
 
-def test_train_and_export_are_not_supported():
-    model = LibreYOLO26(size="n", device="cpu")
-    with pytest.raises(NotImplementedError, match="inference-only"):
-        model.train(data="coco8.yaml")
+def test_export_is_not_supported():
     with pytest.raises(NotImplementedError):
-        model.export(format="onnx")
+        LibreYOLO26(size="n", device="cpu").export(format="onnx")
 
 
 def test_missing_weights_point_to_the_converter():

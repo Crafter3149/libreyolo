@@ -6,7 +6,8 @@ the one-to-many branch with class-aware NMS at their default IoU (0.5 for
 ``predict()``, 0.7 for ``val()``), on their Conv+BatchNorm-fused network.
 ``end2end=True`` selects the one-to-one branch, reduced by top-K selection
 without NMS (the official ``predict(nms=False)``). ``fuse=False`` runs the
-loaded network as it is. Inference only; ``train()`` and ``export()`` raise.
+loaded network as it is. ``train()`` trains both branches with the official
+YOLO26 loss, optimizer and schedule (:mod:`.trainer`); ``export()`` raises.
 
 Input: RGB 0-1, centered letterbox with gray (114) padding and the official
 rounding; prediction pads only to the next multiple of 32, validation gives
@@ -22,6 +23,7 @@ from __future__ import annotations
 import re
 from functools import partial
 from itertools import chain
+from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
 import torch
@@ -30,9 +32,12 @@ from PIL import Image
 
 from ...postprocess.yolo26 import postprocess
 from ...preprocess.yolo26 import Letterbox, preprocess_image, preprocess_numpy
+from ...training.callbacks import TrainCallbacks
+from ...training.ddp_spawn import ddp_aware
 from ...utils.image_loader import ImageInput
 from ...validation.preprocessors import YOLO26ValPreprocessor
 from ..base import BaseModel
+from .config import YOLO26Config
 from .nn import STRIDES, YOLO26_SIZES, LibreYOLO26Model, fused_network
 from .validator import YOLO26Validator
 
@@ -46,6 +51,7 @@ _UNPUBLISHED_REASON = (
 # NMS IoU thresholds the official YOLO26 predictor and validator default to.
 PREDICT_IOU = 0.5
 VAL_IOU = 0.7
+_TRAIN_DEFAULTS = YOLO26Config()
 
 
 class LibreYOLO26(BaseModel):
@@ -84,7 +90,8 @@ class LibreYOLO26(BaseModel):
     TASK_INPUT_SIZES = {"detect": INPUT_SIZES}
     SUPPORTED_TASKS = ("detect",)
     DEFAULT_TASK = "detect"
-    TRAIN_CONFIG = None
+    TRAIN_CONFIG = YOLO26Config
+    RESUME_RESTORES_TRAIN_ARGS = True
     val_preprocessor_class = YOLO26ValPreprocessor
     validator_class = YOLO26Validator
     # P5 maps are concatenated with upsampled ones: sides must be multiples of 32.
@@ -287,14 +294,151 @@ class LibreYOLO26(BaseModel):
         )
 
     # =====================================================================
-    # Unsupported workflows
+    # Training
     # =====================================================================
 
-    def train(self, *args, **kwargs):
-        raise NotImplementedError(
-            "YOLO26 is inference-only in LibreYOLO: its loss, label assignment "
-            "and trainer are not implemented yet."
+    @ddp_aware()
+    def train(
+        self,
+        data: str,
+        *,
+        epochs: int = _TRAIN_DEFAULTS.epochs,
+        batch: int = _TRAIN_DEFAULTS.batch,
+        imgsz: int = _TRAIN_DEFAULTS.imgsz,
+        lr0: float = _TRAIN_DEFAULTS.lr0,
+        optimizer: str = _TRAIN_DEFAULTS.optimizer,
+        device: str = "",
+        workers: int = _TRAIN_DEFAULTS.workers,
+        seed: int = _TRAIN_DEFAULTS.seed,
+        project: str = _TRAIN_DEFAULTS.project,
+        name: str = _TRAIN_DEFAULTS.name,
+        exist_ok: bool = _TRAIN_DEFAULTS.exist_ok,
+        pretrained: bool = True,
+        resume: bool | str | Path = _TRAIN_DEFAULTS.resume,
+        amp: bool = _TRAIN_DEFAULTS.amp,
+        patience: int = _TRAIN_DEFAULTS.patience,
+        allow_download_scripts: bool = False,
+        callbacks: TrainCallbacks = None,
+        loggers=None,
+        **kwargs,
+    ) -> dict:
+        """Train YOLO26 detection on a dataset.
+
+        Trains both head branches with the official YOLO26 loss, label
+        assignment and progressive branch weighting, and its optimizer
+        (``optimizer="auto"``: MuSGD for runs over 10000 nominal steps, else
+        AdamW), warmup, per-epoch learning-rate decay, gradient accumulation
+        to ``nbs=64``, gradient clipping and EMA. Further options are the
+        :class:`~.config.YOLO26Config` fields (``lrf``, ``momentum``,
+        ``weight_decay``, ``warmup_epochs``, ``warmup_bias_lr``,
+        ``warmup_momentum``, ``cos_lr``, ``box``, ``cls``, ``dfl``,
+        augmentation strengths). Images and augmentation come from
+        LibreYOLO's YOLO9 pipeline.
+
+        Args:
+            data: Path to the dataset YAML.
+            epochs: Number of epochs.
+            batch: Global batch size.
+            imgsz: Square training size, a multiple of 32.
+            lr0: Initial learning rate (replaced by the ``auto`` choice).
+            optimizer: ``auto``, ``MuSGD``, ``SGD``, ``AdamW``, ``Adam``,
+                ``Adamax``, ``NAdam``, ``RAdam`` or ``RMSprop``.
+            device: Device to train on ('' = auto-detect).
+            workers: Number of dataloader workers.
+            seed: Random seed.
+            project: Root directory for training runs.
+            name: Experiment name.
+            exist_ok: Reuse an existing experiment directory.
+            pretrained: ``False`` trains a freshly initialized network;
+                otherwise training starts from the loaded weights.
+            resume: ``True`` resumes the loaded training checkpoint, a path
+                resumes that one, with its saved training arguments and run
+                directory; explicit arguments override the saved ones.
+            amp: Automatic mixed precision.
+            patience: Epochs without improvement before stopping early.
+            allow_download_scripts: Allow embedded Python in dataset YAML downloads.
+            callbacks: Optional training callback or iterable of callbacks.
+            loggers: Optional built-in experiment loggers.
+
+        Returns:
+            Training results dict with final_loss, best_mAP50, best_mAP50_95, etc.
+        """
+        from libreyolo.data import load_data_config
+
+        from .trainer import YOLO26Trainer
+
+        if not isinstance(pretrained, bool):
+            raise TypeError(f"pretrained must be True or False, got {pretrained!r}")
+        if seed >= 0:
+            import random
+
+            import numpy as np
+
+            random.seed(seed)
+            np.random.seed(seed)
+            torch.manual_seed(seed)
+            if str(device).lower() not in ("cpu", "mps") and torch.cuda.is_available():
+                torch.cuda.manual_seed_all(seed)
+        resume_path = self._resume_checkpoint(resume) if resume else None
+        try:
+            data_config = load_data_config(
+                data,
+                autodownload=True,
+                allow_scripts=allow_download_scripts,
+                single_cls=bool(kwargs.get("single_cls", False)),
+            )
+            data = data_config.get("yaml_file", data)
+        except Exception as e:
+            raise FileNotFoundError(f"Failed to load dataset config '{data}': {e}") from e
+
+        yaml_nc = data_config.get("nc")
+        yaml_names = data_config.get("names")
+        if yaml_nc is None and yaml_names is not None:
+            yaml_nc = len(yaml_names)
+        if yaml_nc is not None and int(yaml_nc) != self.nb_classes:
+            self._rebuild_for_new_classes(int(yaml_nc))
+        if yaml_names is not None:
+            if isinstance(yaml_names, list):
+                yaml_names = dict(enumerate(yaml_names))
+            self.names = self._sanitize_names(yaml_names, self.nb_classes)
+
+        trainer = YOLO26Trainer(
+            model=self.model,
+            wrapper_model=self,
+            size=self.size,
+            num_classes=self.nb_classes,
+            data=data,
+            epochs=epochs,
+            batch=batch,
+            imgsz=imgsz,
+            lr0=lr0,
+            optimizer=optimizer.lower(),
+            device=device if device else "auto",
+            workers=workers,
+            seed=seed,
+            project=project,
+            name=name,
+            exist_ok=exist_ok,
+            resume=bool(resume_path),
+            amp=amp,
+            patience=patience,
+            allow_download_scripts=allow_download_scripts,
+            callbacks=callbacks,
+            loggers=loggers,
+            **kwargs,
         )
+        if resume_path:
+            trainer.setup()
+            trainer.resume(resume_path)
+        results = trainer.train()
+        best = results.get("best_checkpoint")
+        if best and Path(best).exists():
+            self._load_weights(best)
+        return results
+
+    # =====================================================================
+    # Unsupported workflows
+    # =====================================================================
 
     def export(self, format: str = "onnx", **kwargs) -> str:
         raise NotImplementedError(

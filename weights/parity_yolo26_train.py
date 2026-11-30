@@ -22,17 +22,36 @@ the same inputs and exits non-zero when a target is missed.
    keeps 7 anchors per box; ``gain``: L1 gain 1.0; ``schedule``: the next
    epoch's branch weights) and the compare must then fail.
 
-The batch: the repository sample image (no boxes) and three COCO val2017
-images with their labels, each letterboxed to 640 (centered, gray 114).
-Boxes are snapped to a 5-pixel grid with even 10-pixel sides so that the
-official normalized center/size form and LibreYOLO's normalized corner form
-describe exactly the same pixel boxes.
+2. Optimizer steps (``step-reference`` / ``step-compare``). The official
+   trainer's own loop and LibreYOLO's ``YOLO26Trainer.train()`` each run
+   ``--epochs`` epochs over the same four fixed batches of 16 coco128 images,
+   from the same weights, with the default hyperparameters, AMP and EMA off,
+   validation and augmentation out of the way. ``--run-length short`` makes
+   ``optimizer="auto"`` pick AdamW (64 images), ``long`` makes it pick MuSGD
+   (the run is counted as 10^6 images). With 3 epochs of 4 batches the
+   warmup spans 8 batches: accumulation ramps from 1 to 4, learning rates
+   rise from 0 and momentum from 0.8. The compare checks every optimizer
+   step's learning rate and momentum per group, every batch's loss, and the
+   weights and buffers after the last step (max abs difference within
+   ``--tol``). ``--break bias-warmup`` (bias warmup starting at 0.1) and
+   ``--break accumulate`` (nbs 32) must fail.
+
+       python weights/parity_yolo26_train.py step-reference --official yolo26n.pt --out step-n.pt
+       python weights/parity_yolo26_train.py step-compare --bundle step-n.pt --weights LibreYOLO26n.pt
+
+Batches: images letterboxed to 640 (centered, gray 114); the loss batch is
+the repository sample image (no boxes) and three COCO val2017 images. Boxes
+are snapped to a 5-pixel grid with even 10-pixel sides so that the official
+normalized center/size form and LibreYOLO's normalized corner form describe
+exactly the same pixel boxes.
 """
 
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -73,7 +92,7 @@ def _letterbox(bgr: np.ndarray, size: int = _IMGSZ):
     canvas = np.full((size, size, 3), 114, dtype=np.uint8)
     top, left = (size - new_h) // 2, (size - new_w) // 2
     canvas[top : top + new_h, left : left + new_w] = resized
-    rgb = np.ascontiguousarray(canvas[:, :, ::-1].transpose(2, 0, 1), dtype=np.float32) / 255.0
+    rgb = np.ascontiguousarray(canvas[:, :, ::-1].transpose(2, 0, 1))
     return torch.from_numpy(rgb), ratio, left, top
 
 
@@ -88,28 +107,34 @@ def _snap(boxes: np.ndarray) -> np.ndarray:
     return np.stack((x1, y1, x1 + w, y1 + h), 1)
 
 
+def _labelled(image: Path, labels: Path):
+    """A letterboxed uint8 RGB image with its YOLO labels as snapped pixel boxes."""
+    import cv2
+
+    bgr = cv2.imread(str(image))
+    h, w = bgr.shape[:2]
+    canvas, ratio, left, top = _letterbox(bgr)
+    rows = np.loadtxt(labels, ndmin=2) if labels.is_file() else np.zeros((0, 5))
+    rows = rows.reshape(-1, 5)
+    cx, cy, bw, bh = rows[:, 1] * w, rows[:, 2] * h, rows[:, 3] * w, rows[:, 4] * h
+    xyxy = np.stack((cx - bw / 2, cy - bh / 2, cx + bw / 2, cy + bh / 2), 1) * ratio
+    xyxy[:, [0, 2]] += left
+    xyxy[:, [1, 3]] += top
+    return canvas, torch.from_numpy(_snap(xyxy)).float().reshape(-1, 4), torch.from_numpy(rows[:, 0]).float()
+
+
 def _loss_batch(coco: Path) -> dict:
     """Images ``(4, 3, 640, 640)`` and per-image pixel xyxy boxes and classes."""
     import cv2
 
-    images, boxes, classes = [], [], []
     sample, *_ = _letterbox(cv2.imread(str(_SAMPLE_IMAGE)))
-    images.append(sample)
-    boxes.append(torch.zeros(0, 4))
-    classes.append(torch.zeros(0))
+    images, boxes, classes = [sample], [torch.zeros(0, 4)], [torch.zeros(0)]
     for stem in _COCO_IMAGES:
-        bgr = cv2.imread(str(coco / "images" / "val2017" / f"{stem}.jpg"))
-        h, w = bgr.shape[:2]
-        image, ratio, left, top = _letterbox(bgr)
-        rows = np.loadtxt(coco / "labels" / "val2017" / f"{stem}.txt", ndmin=2)
-        cx, cy, bw, bh = rows[:, 1] * w, rows[:, 2] * h, rows[:, 3] * w, rows[:, 4] * h
-        xyxy = np.stack((cx - bw / 2, cy - bh / 2, cx + bw / 2, cy + bh / 2), 1) * ratio
-        xyxy[:, [0, 2]] += left
-        xyxy[:, [1, 3]] += top
+        image, b, c = _labelled(coco / "images" / "val2017" / f"{stem}.jpg", coco / "labels" / "val2017" / f"{stem}.txt")
         images.append(image)
-        boxes.append(torch.from_numpy(_snap(xyxy)).float())
-        classes.append(torch.from_numpy(rows[:, 0]).float())
-    return {"images": torch.stack(images), "boxes": boxes, "classes": classes}
+        boxes.append(b)
+        classes.append(c)
+    return {"images": torch.stack(images).float() / 255, "boxes": boxes, "classes": classes}
 
 
 def _official_batch(data: dict, device: str) -> dict:
@@ -278,7 +303,7 @@ def loss_compare(bundle_path: str, weights: str, device: str, broken: str | None
     named = dict(net.named_parameters())
     images = bundle["data"]["images"].to(device)
     targets = libreyolo_targets(bundle["data"]).to(device)
-    criterion = YOLO26Loss(wrapper.nb_classes, gains)
+    criterion = YOLO26Loss(gains)
 
     rows, ok = [], True
     for point in bundle["points"]:
@@ -342,6 +367,294 @@ def loss_compare(bundle_path: str, weights: str, device: str, broken: str | None
     return 0 if ok else 1
 
 
+# =============================================================================
+# 2. optimizer steps
+# =============================================================================
+
+_STEP_BATCHES, _STEP_BATCH = 4, 16
+# Images the "auto" optimizer rule is told the run has: a short run picks
+# AdamW, a long one MuSGD.
+_RUN_LENGTHS = {"short": _STEP_BATCHES * _STEP_BATCH, "long": 1_000_000}
+_GROUP_KINDS = {"bn": "norm"}  # official group names that LibreYOLO names differently
+
+
+def _deterministic_training() -> None:
+    """What the official trainer sets for ``deterministic=True``, plus FP32 only."""
+    os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
+    _deterministic()
+    torch.use_deterministic_algorithms(True, warn_only=True)
+    torch.utils.deterministic.fill_uninitialized_memory = False
+
+
+def _step_batches(coco128: Path) -> list[dict]:
+    """Four batches of 16 letterboxed coco128 images: uint8 images, pixel boxes, classes."""
+    root = coco128 / "coco128"
+    stems = sorted(p.stem for p in (root / "images" / "train2017").glob("*.jpg"))[: _STEP_BATCHES * _STEP_BATCH]
+    batches = []
+    for start in range(0, len(stems), _STEP_BATCH):
+        images, boxes, classes = [], [], []
+        for stem in stems[start : start + _STEP_BATCH]:
+            image, b, c = _labelled(root / "images" / "train2017" / f"{stem}.jpg", root / "labels" / "train2017" / f"{stem}.txt")
+            images.append(image)
+            boxes.append(b)
+            classes.append(c)
+        batches.append({"images": torch.stack(images), "boxes": boxes, "classes": classes, "files": stems[start : start + _STEP_BATCH]})
+    return batches
+
+
+def _data_yaml(coco128: Path, project: str) -> str:
+    names = "\n".join(f"  {i}: class{i}" for i in range(80))
+    path = Path(project) / "coco128-parity.yaml"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    root = (coco128 / "coco128").as_posix()
+    path.write_text(f"path: {root}\ntrain: images/train2017\nval: images/train2017\nnc: 80\nnames:\n{names}\n")
+    return str(path)
+
+
+class _Images:
+    """A dataset stand-in: only its length and labels are read."""
+
+    labels: tuple = ()
+
+    def __init__(self, length: int):
+        self.length = length
+
+    def __len__(self) -> int:
+        return self.length
+
+
+class _FixedLoader:
+    """The same batches every epoch, in order."""
+
+    num_workers = 0
+    drop_last = False
+
+    def __init__(self, batches: list, run_images: int, make):
+        self.batches, self.make = batches, make
+        self.dataset = _Images(run_images)
+        self.batch_size = _STEP_BATCH
+        self.sampler = range(_STEP_BATCHES * _STEP_BATCH)
+
+    def __len__(self) -> int:
+        return len(self.batches)
+
+    def __iter__(self):
+        return (self.make(batch) for batch in self.batches)
+
+    def reset(self) -> None:
+        pass
+
+
+def _record_steps(optimizer, steps: list, kind_key: str) -> None:
+    step = optimizer.step
+
+    def recorded(*args, **kwargs):
+        steps.append(
+            [
+                {
+                    "kind": _GROUP_KINDS.get(group.get(kind_key), group.get(kind_key)),
+                    "lr": float(group["lr"]),
+                    "momentum": float(group["momentum"]) if "momentum" in group else None,
+                    "params": len(group["params"]),
+                }
+                for group in optimizer.param_groups
+            ]
+        )
+        return step(*args, **kwargs)
+
+    optimizer.step = recorded
+
+
+def step_reference(
+    official: str, out: str, coco128: Path, run_length: str, epochs: int, project: str, device: str
+) -> None:
+    from types import SimpleNamespace
+
+    import ultralytics
+    from ultralytics.models.yolo.detect import DetectionTrainer
+    from ultralytics.utils.torch_utils import unwrap_model
+
+    _deterministic_training()
+    batches = _step_batches(coco128)
+
+    def make(batch: dict) -> dict:
+        data = _official_batch({"images": batch["images"], "boxes": batch["boxes"], "classes": batch["classes"]}, "cpu")
+        data.update(im_file=batch["files"], ori_shape=[(640, 640)] * _STEP_BATCH, resized_shape=[(640, 640)] * _STEP_BATCH)
+        data["img"] = batch["images"].clone()  # uint8; the trainer divides by 255 on the device
+        return data
+
+    trainer = DetectionTrainer(
+        overrides={
+            "model": official,
+            "data": _data_yaml(coco128, project),
+            "epochs": epochs,
+            "batch": _STEP_BATCH,
+            "imgsz": _IMGSZ,
+            "amp": False,
+            "val": False,
+            "plots": False,
+            "workers": 0,
+            "project": project,
+            "name": f"step-official-{run_length}",
+            "exist_ok": True,
+            "device": "cpu" if device == "cpu" else "0",
+            "verbose": False,
+        }
+    )
+    _deterministic()  # the trainer seeds and sets determinism; keep TF32 off as well
+    trainer.get_dataloader = lambda *args, **kwargs: _FixedLoader(batches, _RUN_LENGTHS[run_length], make)
+    trainer.get_validator = lambda: SimpleNamespace(metrics=SimpleNamespace(keys=[]))
+    trainer.validate = lambda: ({}, 0.0)
+    trainer.save_model = lambda: False
+    trainer.final_eval = lambda: None
+    steps, losses = [], []
+
+    def after_setup(t):
+        t.ema.enabled = False
+        _record_steps(t.optimizer, steps, "param_group")
+
+    trainer.add_callback("on_pretrain_routine_end", after_setup)
+    trainer.add_callback(
+        "on_train_batch_end", lambda t: losses.append({"loss": float(t.loss.detach()), "accumulate": int(t.accumulate)})
+    )
+    trainer.train()
+    model = unwrap_model(trainer.model)
+    torch.save(
+        {
+            "official": Path(official).name,
+            "run_length": run_length,
+            "epochs": epochs,
+            "device": device,
+            "batches": batches,
+            "optimizer": type(trainer.optimizer).__name__,
+            "args": {k: getattr(trainer.args, k) for k in ("optimizer", "lr0", "momentum", "warmup_bias_lr", "nbs")},
+            "steps": steps,
+            "losses": losses,
+            "state": {k: v.detach().cpu().clone() for k, v in model.state_dict().items()},
+            "versions": _versions(ultralytics.__version__),
+        },
+        out,
+    )
+    print(f"{type(trainer.optimizer).__name__}: {len(steps)} steps over {len(losses)} batches; wrote {out}")
+
+
+def step_compare(
+    bundle_path: str, weights: str, project: str, device: str, tol: float, broken: str | None, json_out: str | None
+) -> int:
+    from _conversion_utils import add_repo_root_to_path
+
+    add_repo_root_to_path()
+    from libreyolo import LibreYOLO
+    from libreyolo.models.yolo26.convert import upstream_to_native_key
+    from libreyolo.models.yolo26.trainer import YOLO26Trainer
+
+    _deterministic_training()
+    bundle = torch.load(bundle_path, map_location="cpu", weights_only=True)
+    wrapper = LibreYOLO(weights, device=device)
+    overrides = {"nbs": 32} if broken == "accumulate" else {}
+    trainer = YOLO26Trainer(
+        model=wrapper.model,
+        wrapper_model=wrapper,
+        size=wrapper.size,
+        num_classes=wrapper.nb_classes,
+        data=str(Path(project) / "coco128-parity.yaml"),
+        epochs=bundle["epochs"],
+        batch=_STEP_BATCH,
+        imgsz=_IMGSZ,
+        amp=False,
+        ema=False,
+        eval_interval=0,
+        workers=0,
+        device=device,
+        project=project,
+        name=f"step-libreyolo-{bundle['run_length']}",
+        exist_ok=True,
+        **overrides,
+    )
+    def make(batch: dict):
+        data = {"boxes": batch["boxes"], "classes": batch["classes"]}
+        # Divided on the device, as the official trainer does (a reciprocal multiply on CUDA).
+        return batch["images"].to(device).float() / 255, libreyolo_targets(data), [(640, 640)] * _STEP_BATCH, list(range(_STEP_BATCH))
+
+    def setup_data():
+        trainer.num_classes = wrapper.nb_classes
+        trainer.train_loader = _FixedLoader(bundle["batches"], _RUN_LENGTHS[bundle["run_length"]], make)
+        return trainer.train_loader.dataset
+
+    trainer._setup_data = setup_data
+    trainer.setup()
+    if broken == "bias-warmup":  # bias groups warm up from 0.1 although "auto" starts them at 0
+        trainer.lr_scheduler = dataclasses.replace(trainer.lr_scheduler, warmup_bias_lr=0.1)
+    _deterministic()
+    steps, losses = [], []
+    _record_steps(trainer.optimizer, steps, "kind")
+    forward = trainer.on_forward
+
+    def on_forward(imgs, targets, polygons=None):
+        outputs = forward(imgs, targets, polygons)
+        losses.append({"loss": float(outputs["total_loss"].detach()), "accumulate": int(trainer._accumulate)})
+        return outputs
+
+    trainer.on_forward = on_forward
+    trainer.train()
+
+    state = wrapper.model.state_dict()
+    diffs = {}
+    for name, ref in bundle["state"].items():
+        if ref.is_floating_point():
+            diffs[name] = _max_abs(state[upstream_to_native_key(name)].detach().cpu(), ref)
+    moved = {name: _max_abs(bundle["state"][name], _initial(weights)[upstream_to_native_key(name)]) for name in diffs}
+    step_rows = []
+    ok = len(steps) == len(bundle["steps"]) and len(losses) == len(bundle["losses"])
+    for i, (ours, ref) in enumerate(zip(steps, bundle["steps"])):
+        groups_ok = [
+            (a["kind"], a["params"]) == (b["kind"], b["params"])
+            and a["lr"] == b["lr"]
+            and a["momentum"] == b["momentum"]
+            for a, b in zip(ours, ref)
+        ]
+        ok &= len(ours) == len(ref) and all(groups_ok)
+        step_rows.append({"step": i, "groups_equal": sum(groups_ok), "groups": len(ref), "lr": [g["lr"] for g in ours if g["params"]]})
+    loss_rows = []
+    for i, (ours, ref) in enumerate(zip(losses, bundle["losses"])):
+        rel = abs(ours["loss"] - ref["loss"]) / max(abs(ref["loss"]), 1e-12)
+        ok &= ours["accumulate"] == ref["accumulate"]
+        loss_rows.append({"batch": i, "loss": ours["loss"], "loss_ref": ref["loss"], "rel": rel, "accumulate": (ours["accumulate"], ref["accumulate"])})
+    worst = max(diffs, key=diffs.get)
+    ok &= diffs[worst] <= tol
+
+    print(f"bundle {bundle['official']} {bundle['optimizer']} ({bundle['run_length']} run), args {bundle['args']}; break={broken}")
+    print(f"optimizer steps: ours {len(steps)}, official {len(bundle['steps'])}; batches ours {len(losses)}, official {len(bundle['losses'])}")
+    print("| step | groups equal (kind, size, lr, momentum) | lr of non-empty groups |")
+    print("|---|---|---|")
+    for r in step_rows:
+        print(f"| {r['step']} | {r['groups_equal']}/{r['groups']} | {', '.join(f'{v:.6g}' for v in r['lr'])} |")
+    print("| batch | loss ours | loss official | rel | accumulate ours/official |")
+    print("|---|---|---|---|---|")
+    for r in loss_rows:
+        print(f"| {r['batch']} | {r['loss']:.6f} | {r['loss_ref']:.6f} | {r['rel']:.1e} | {r['accumulate'][0]}/{r['accumulate'][1]} |")
+    print(
+        f"weights after the last step: max abs diff {diffs[worst]:.3e} ({worst}); "
+        f"largest official change from the start {max(moved.values()):.3e}; tensors compared {len(diffs)}"
+    )
+    print(f"reference: {json.dumps(bundle['versions'])}; torch here {torch.__version__}")
+    print("STEP PARITY OK" if ok else "STEP PARITY FAILED")
+    if json_out:
+        Path(json_out).write_text(
+            json.dumps(
+                {"steps": step_rows, "losses": loss_rows, "max_abs": diffs[worst], "worst": worst, "moved": max(moved.values()), "ok": ok, "break": broken},
+                indent=1,
+            )
+        )
+    return 0 if ok else 1
+
+
+def _initial(weights: str) -> dict:
+    from libreyolo.utils.serialization import load_untrusted_torch_file
+
+    return load_untrusted_torch_file(weights, map_location="cpu", context="parity")["model"]
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     steps = parser.add_subparsers(dest="step", required=True)
@@ -361,11 +674,34 @@ def main() -> int:
     cmp_.add_argument("--break", dest="broken", choices=("stal", "topk", "gain", "schedule"))
     cmp_.add_argument("--json", dest="json_out")
 
+    sref = steps.add_parser("step-reference", help="official optimizer steps on fixed batches (needs ultralytics)")
+    sref.add_argument("--official", required=True)
+    sref.add_argument("--out", required=True)
+    sref.add_argument("--coco128", type=Path, default=Path("D:/claude-scratch/libreyolo26/coco128"))
+    sref.add_argument("--run-length", choices=tuple(_RUN_LENGTHS), default="short")
+    sref.add_argument("--epochs", type=int, default=3)
+    sref.add_argument("--project", default="D:/claude-scratch/libreyolo26/train/runs")
+    sref.add_argument("--device", default=default_device)
+
+    scmp = steps.add_parser("step-compare", help="LibreYOLO26 trainer steps against a step bundle")
+    scmp.add_argument("--bundle", required=True)
+    scmp.add_argument("--weights", required=True)
+    scmp.add_argument("--project", default="D:/claude-scratch/libreyolo26/train/runs")
+    scmp.add_argument("--device", default=default_device)
+    scmp.add_argument("--tol", type=float, default=1e-5)
+    scmp.add_argument("--break", dest="broken", choices=("bias-warmup", "accumulate"))
+    scmp.add_argument("--json", dest="json_out")
+
     args = parser.parse_args()
     if args.step == "loss-reference":
         loss_reference(args.official, args.out, args.coco, args.epochs, args.device)
         return 0
-    return loss_compare(args.bundle, args.weights, args.device, args.broken, args.json_out)
+    if args.step == "loss-compare":
+        return loss_compare(args.bundle, args.weights, args.device, args.broken, args.json_out)
+    if args.step == "step-reference":
+        step_reference(args.official, args.out, args.coco128, args.run_length, args.epochs, args.project, args.device)
+        return 0
+    return step_compare(args.bundle, args.weights, args.project, args.device, args.tol, args.broken, args.json_out)
 
 
 if __name__ == "__main__":
