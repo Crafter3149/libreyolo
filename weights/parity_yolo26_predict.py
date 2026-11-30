@@ -49,13 +49,12 @@ import random
 import sys
 from pathlib import Path
 
-import numpy as np
 import torch
 
 _SAMPLE_IMAGE = Path(__file__).resolve().parents[1] / "libreyolo" / "assets" / "guggenheim-bilbao.jpg"
 _MODES = ("default", "end2end")
-# Targets of a matched detection pair; scores differ by ~2e-6 from the
-# official Conv+BatchNorm fusion alone.
+# Targets of a matched detection pair. The official predictor fuses
+# Conv+BatchNorm, which alone moves scores by up to ~3e-5.
 _BOX_TOL = 0.1
 _SCORE_TOL = 1e-4
 
@@ -225,14 +224,15 @@ def compare_predict(bundle_path: str, weights: str, device: str, json_out: str |
             m["head_end2end_ref"] = ref[mode]["head_end2end"]
             if not _on_target(m) and same_shape:
                 # Single-factor rerun: our network and postprocess on the official canvas.
+                from libreyolo.preprocess.yolo26 import Letterbox
+
+                settings = bundle["settings"][mode]
+                h, w = ref["orig_hw"]
+                letterbox = Letterbox.fit(h, w, model._get_input_size(), stride=32)
                 with torch.no_grad():
                     x = ref["canvas"].float().div(255).unsqueeze(0).to(model.device)
-                    from libreyolo.preprocess.yolo26 import Letterbox
-
-                    h, w = ref["orig_hw"]
-                    letterbox = Letterbox.fit(h, w, model._get_input_size(), stride=32)
                     det = model._postprocess(
-                        model._forward(x), 0.25, 0.7, (w, h), ratio=letterbox
+                        model._forward(x), settings["conf"], settings["iou"], (w, h), ratio=letterbox
                     )
                 m["on_official_canvas"] = _match(ref[mode], _detections(det["boxes"], det["scores"], det["classes"]))
             row[mode] = m
