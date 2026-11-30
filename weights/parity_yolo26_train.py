@@ -33,7 +33,8 @@ the same inputs and exits non-zero when a target is missed.
    rise from 0 and momentum from 0.8. The compare checks every optimizer
    step's learning rate and momentum per group, every batch's loss, and the
    weights and buffers after the last step (max abs difference within
-   ``--tol``). ``--break bias-warmup`` (bias warmup starting at 0.1) and
+   ``--tol``). ``--amp`` runs both sides with mixed precision instead.
+   ``--break bias-warmup`` (bias warmup starting at 0.1) and
    ``--break accumulate`` (nbs 32) must fail.
 
        python weights/parity_yolo26_train.py step-reference --official yolo26n.pt --out step-n.pt
@@ -466,7 +467,7 @@ def _record_steps(optimizer, steps: list, kind_key: str) -> None:
 
 
 def step_reference(
-    official: str, out: str, coco128: Path, run_length: str, epochs: int, project: str, device: str
+    official: str, out: str, coco128: Path, run_length: str, epochs: int, project: str, device: str, amp: bool = False
 ) -> None:
     from types import SimpleNamespace
 
@@ -490,12 +491,12 @@ def step_reference(
             "epochs": epochs,
             "batch": _STEP_BATCH,
             "imgsz": _IMGSZ,
-            "amp": False,
+            "amp": amp,
             "val": False,
             "plots": False,
             "workers": 0,
             "project": project,
-            "name": f"step-official-{run_length}",
+            "name": f"step-official-{run_length}{'-amp' if amp else ''}",
             "exist_ok": True,
             "device": "cpu" if device == "cpu" else "0",
             "verbose": False,
@@ -523,6 +524,7 @@ def step_reference(
         {
             "official": Path(official).name,
             "run_length": run_length,
+            "amp": amp,
             "epochs": epochs,
             "device": device,
             "batches": batches,
@@ -561,13 +563,13 @@ def step_compare(
         epochs=bundle["epochs"],
         batch=_STEP_BATCH,
         imgsz=_IMGSZ,
-        amp=False,
+        amp=bool(bundle.get("amp", False)),
         ema=False,
         eval_interval=0,
         workers=0,
         device=device,
         project=project,
-        name=f"step-libreyolo-{bundle['run_length']}",
+        name=f"step-libreyolo-{bundle['run_length']}{'-amp' if bundle.get('amp') else ''}",
         exist_ok=True,
         **overrides,
     )
@@ -682,6 +684,7 @@ def main() -> int:
     sref.add_argument("--epochs", type=int, default=3)
     sref.add_argument("--project", default="D:/claude-scratch/libreyolo26/train/runs")
     sref.add_argument("--device", default=default_device)
+    sref.add_argument("--amp", action="store_true", help="mixed precision (fp16 autocast and gradient scaling) on both sides")
 
     scmp = steps.add_parser("step-compare", help="LibreYOLO26 trainer steps against a step bundle")
     scmp.add_argument("--bundle", required=True)
@@ -699,7 +702,9 @@ def main() -> int:
     if args.step == "loss-compare":
         return loss_compare(args.bundle, args.weights, args.device, args.broken, args.json_out)
     if args.step == "step-reference":
-        step_reference(args.official, args.out, args.coco128, args.run_length, args.epochs, args.project, args.device)
+        step_reference(
+            args.official, args.out, args.coco128, args.run_length, args.epochs, args.project, args.device, args.amp
+        )
         return 0
     return step_compare(args.bundle, args.weights, args.project, args.device, args.tol, args.broken, args.json_out)
 
