@@ -13,6 +13,7 @@ normalization constants match the official ones.
 from __future__ import annotations
 
 import math
+import platform
 from dataclasses import dataclass
 from typing import Dict, List, Literal, Sequence, Tuple
 
@@ -20,6 +21,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch import Tensor
+from torch.nn.utils.fusion import fuse_conv_bn_weights
 
 from ..yolo9.nn import Conv
 
@@ -385,9 +387,57 @@ class LibreYOLO26Model(nn.Module):
         return {"predictions": predictions, "raw_outputs": raw}
 
 
+# =============================================================================
+# The network the official predictor and validator run
+# =============================================================================
+
+
+def official_memory_format(device: torch.device) -> torch.memory_format:
+    """The weight layout the official loader gives a network on ``device``:
+    channels-last on an x86 CPU with oneDNN under Linux or Windows, contiguous
+    everywhere else (CUDA included)."""
+    channels_last = (
+        device.type == "cpu"
+        and platform.machine() in ("AMD64", "x86_64")
+        and platform.system() in ("Linux", "Windows")
+        and torch.backends.mkldnn.is_available()
+        and torch.backends.mkldnn.enabled
+    )
+    return torch.channels_last if channels_last else torch.contiguous_format
+
+
+def fused_network(model: LibreYOLO26Model) -> LibreYOLO26Model:
+    """A new network computing what the official fused YOLO26 network computes.
+
+    Built from ``model``'s state on ``model``'s device, in eval mode, with the
+    batch norm of every convolution block folded into its convolution by
+    :func:`torch.nn.utils.fusion.fuse_conv_bn_weights` on that device, then
+    laid out in :func:`official_memory_format`: the official predictor and
+    validator load, fuse and lay out their network the same way. ``model`` is
+    not changed, and no hook registered on it is carried over.
+    """
+    device = next(model.parameters()).device
+    with torch.device(device):
+        fused = LibreYOLO26Model(size=model.size, nb_classes=model.nc)
+    fused.load_state_dict(model.state_dict())
+    fused.head.export = model.head.export
+    fused.eval()
+    with torch.no_grad():
+        for block in fused.modules():
+            if isinstance(block, Conv) and isinstance(block.bn, nn.BatchNorm2d):
+                conv, bn = block.conv, block.bn
+                conv.weight, conv.bias = fuse_conv_bn_weights(
+                    conv.weight, conv.bias, bn.running_mean, bn.running_var, bn.eps, bn.weight, bn.bias
+                )
+                block.bn = nn.Identity()
+    return fused.to(memory_format=official_memory_format(device)).requires_grad_(False)
+
+
 __all__ = [
     "YOLO26_SIZES",
     "YOLO26Size",
     "YOLO26Head",
     "LibreYOLO26Model",
+    "fused_network",
+    "official_memory_format",
 ]

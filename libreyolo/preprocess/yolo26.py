@@ -6,9 +6,10 @@ moves YOLO26 detections measurably (``weights/parity_yolo26_predict.py``):
 * the resized sides are rounded, not truncated: to the nearest pixel for
   prediction, up (``math.ceil``, capped at the input size) for validation,
   as the official predictor and validator do;
-* for prediction the canvas is the smallest multiple of the network stride
-  that holds the resized image (a 1536x1194 photo runs at 640x512), not the
-  full square.
+* the canvas is not always the full square: prediction uses the smallest
+  multiple of the network stride that holds the resized image (a 1536x1194
+  photo runs at 640x512), and validation gives every batch its own canvas
+  (:func:`val_batches`).
 
 The pad is split as in the shared ``center`` mode, the odd pixel going to the
 bottom and right, and the resize is bilinear in both directions.
@@ -22,7 +23,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Callable, Optional, Tuple
+from typing import Callable, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
@@ -32,6 +33,8 @@ from ..utils.image_loader import ImageInput, ImageLoader
 from . import as_batched_input
 
 PAD_VALUE = 114
+# The official validator pads each rect batch canvas by half a stride.
+VAL_RECT_PAD = 0.5
 
 
 @dataclass(frozen=True)
@@ -39,18 +42,24 @@ class Letterbox:
     """Where an aspect-preserving resize of an image sits on the network canvas.
 
     Attributes:
-        ratio: ``(height, width)`` scale from original to resized pixels, per
-            side: the resized side over the original one. Rounding the
-            resized sides makes the two differ slightly.
+        original: ``(height, width)`` of the source image.
         resized: ``(height, width)`` of the resized image.
         canvas: ``(height, width)`` of the network input.
         pad: ``(top, left)`` offset of the resized image on the canvas.
     """
 
-    ratio: Tuple[float, float]
+    original: Tuple[int, int]
     resized: Tuple[int, int]
     canvas: Tuple[int, int]
     pad: Tuple[int, int]
+
+    @property
+    def ratio(self) -> Tuple[float, float]:
+        """``(height, width)`` scale from original to resized pixels, per side.
+
+        Rounding the resized sides makes the two differ slightly.
+        """
+        return (self.resized[0] / self.original[0], self.resized[1] / self.original[1])
 
     @classmethod
     def fit(
@@ -60,36 +69,40 @@ class Letterbox:
         size: ImageSize,
         *,
         stride: Optional[int] = None,
+        canvas: Optional[Tuple[int, int]] = None,
         round_side: Callable[[float], int] = round,
     ) -> "Letterbox":
         """Place a ``height x width`` image in ``size``, keeping its aspect.
 
         Each resized side is ``round_side(side * min(size / original))``,
-        kept within ``[1, size]``. Without ``stride`` the canvas is ``size``.
-        With it, the canvas is the smallest multiple of ``stride`` on each
-        side that holds the resized image (``size`` itself being a multiple
-        of ``stride``).
+        kept within ``[1, size]``. The canvas is ``size``; with ``stride``,
+        the smallest multiple of ``stride`` on each side that holds the
+        resized image (``size`` itself being a multiple of ``stride``); with
+        ``canvas``, that canvas, which must hold the resized image.
         """
         if height <= 0 or width <= 0:
             raise ValueError(f"image size must be positive, got {(height, width)}")
+        if stride is not None and canvas is not None:
+            raise ValueError("give stride or canvas, not both")
         size_h, size_w = _input_size_hw(size)
         scale = min(size_h / height, size_w / width)
         resized = (
             min(max(round_side(height * scale), 1), size_h),
             min(max(round_side(width * scale), 1), size_w),
         )
-        if stride is None:
-            canvas = (size_h, size_w)
-        else:
-            canvas = tuple(math.ceil(side / stride) * stride for side in resized)
+        if canvas is None:
+            canvas = (size_h, size_w) if stride is None else tuple(math.ceil(side / stride) * stride for side in resized)
+        elif canvas[0] < resized[0] or canvas[1] < resized[1]:
+            raise ValueError(f"canvas {canvas} cannot hold the resized image {resized}")
         pad = ((canvas[0] - resized[0]) // 2, (canvas[1] - resized[1]) // 2)
-        ratio = (resized[0] / height, resized[1] / width)
-        return cls(ratio, resized, canvas, pad)
+        return cls((height, width), resized, (int(canvas[0]), int(canvas[1])), pad)
 
     def apply(self, image: np.ndarray, fill: int = PAD_VALUE) -> np.ndarray:
-        """Resize an HWC uint8 image and pad it onto the canvas."""
+        """Resize an HWC uint8 image of the original size and pad it onto the canvas."""
+        if image.shape[:2] != self.original:
+            raise ValueError(f"image is {image.shape[:2]}, this placement is for {self.original}")
         height, width = self.resized
-        if image.shape[:2] != self.resized:
+        if self.resized != self.original:
             image = cv2.resize(image, (width, height), interpolation=cv2.INTER_LINEAR)
         canvas = np.full((*self.canvas, *image.shape[2:]), fill, dtype=np.uint8)
         top, left = self.pad
@@ -103,6 +116,88 @@ class Letterbox:
         boxes[..., [0, 2]] = (boxes[..., [0, 2]] - left) / ratio_w
         boxes[..., [1, 3]] = (boxes[..., [1, 3]] - top) / ratio_h
         return boxes
+
+
+def val_letterbox(height: int, width: int, imgsz: ImageSize, canvas: Optional[Tuple[int, int]] = None) -> Letterbox:
+    """The official validator's placement of one image: each side resized to
+    ``ceil(side * imgsz / longest side)``, capped at ``imgsz``, centered on
+    ``canvas`` (default: the ``imgsz`` square)."""
+    return Letterbox.fit(height, width, imgsz, canvas=canvas, round_side=math.ceil)
+
+
+@dataclass(frozen=True)
+class ValBatch:
+    """One validation batch: the images it holds and the canvas they share.
+
+    Attributes:
+        indices: Dataset indices of the images, in batch order.
+        letterboxes: Each image's placement on the batch canvas, in the same
+            order. Drawing the batch and restoring its boxes read these.
+    """
+
+    indices: Tuple[int, ...]
+    letterboxes: Tuple[Letterbox, ...]
+
+    def __post_init__(self) -> None:
+        if not self.indices or len(self.indices) != len(self.letterboxes):
+            raise ValueError("a batch needs one placement per image and at least one image")
+        if len({letterbox.canvas for letterbox in self.letterboxes}) != 1:
+            raise ValueError("every image of a batch must be placed on the same canvas")
+
+    @property
+    def canvas(self) -> Tuple[int, int]:
+        return self.letterboxes[0].canvas
+
+
+def val_batches(
+    sizes: Sequence[Tuple[int, int]],
+    batch_size: int,
+    imgsz: int,
+    *,
+    rect: bool = True,
+    stride: int = 32,
+    paths: Optional[Sequence[str]] = None,
+) -> Tuple[ValBatch, ...]:
+    """Batches of images with ``sizes`` (``(height, width)`` per dataset index)
+    as the official YOLO26 validator forms them.
+
+    With ``rect`` (the official ``val()`` default) the images are sorted by
+    aspect ratio ``a = height / width`` and cut into batches in that order.
+    The sort is numpy's default ``argsort``, which is not stable, over the
+    images in the order the official dataset lists them: sorted by
+    ``paths`` when given. Each side of a batch canvas is
+    ``ceil(s * imgsz / stride + 0.5) * stride`` with ``s`` per side
+    ``(max a, 1)`` when every image of the batch is wide (``a < 1``),
+    ``(1, 1 / min a)`` when every image is tall (``a > 1``) and ``(1, 1)``
+    otherwise. Without ``rect`` the images keep dataset order and every
+    canvas is the ``imgsz`` square. Each image is placed by
+    :func:`val_letterbox`.
+    """
+    if batch_size < 1:
+        raise ValueError(f"batch_size must be at least 1, got {batch_size}")
+    if not sizes:
+        return ()
+    order = list(range(len(sizes)))
+    if rect:
+        if paths is not None:
+            order.sort(key=lambda index: paths[index])
+        shapes = np.array([sizes[index] for index in order], dtype=np.float64)
+        aspect = shapes[:, 0] / shapes[:, 1]
+        by_aspect = aspect.argsort()
+        order, aspect = [order[i] for i in by_aspect], aspect[by_aspect]
+    batches = []
+    for start in range(0, len(order), batch_size):
+        members = order[start : start + batch_size]
+        canvas = (imgsz, imgsz)
+        if rect:
+            low, high = aspect[start : start + batch_size].min(), aspect[start : start + batch_size].max()
+            shape = [high, 1] if high < 1 else [1, 1 / low] if low > 1 else [1, 1]
+            sides = np.ceil(np.array(shape) * imgsz / stride + VAL_RECT_PAD).astype(int) * stride
+            canvas = (int(sides[0]), int(sides[1]))
+        batches.append(
+            ValBatch(tuple(members), tuple(val_letterbox(*sizes[index], imgsz, canvas) for index in members))
+        )
+    return tuple(batches)
 
 
 def _to_chw(canvas: np.ndarray) -> np.ndarray:
@@ -139,4 +234,12 @@ def preprocess_image(
     return as_batched_input(chw), img.copy(), img.size, letterbox
 
 
-__all__ = ["Letterbox", "PAD_VALUE", "preprocess_image", "preprocess_numpy"]
+__all__ = [
+    "Letterbox",
+    "PAD_VALUE",
+    "ValBatch",
+    "preprocess_image",
+    "preprocess_numpy",
+    "val_batches",
+    "val_letterbox",
+]
