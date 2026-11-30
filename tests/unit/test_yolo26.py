@@ -25,7 +25,13 @@ from libreyolo.models.yolo26.convert import (
     is_upstream_state_dict,
     upstream_to_native_key,
 )
-from libreyolo.models.yolo26.nn import YOLO26_SIZES, LibreYOLO26Model, YOLO26Head
+from libreyolo.models.yolo26.nn import (
+    YOLO26_SIZES,
+    LibreYOLO26Model,
+    YOLO26Head,
+    fused_network,
+    official_memory_format,
+)
 from libreyolo.postprocess.yolo26 import postprocess
 from libreyolo.preprocess.yolo26 import Letterbox
 from libreyolo.utils.serialization import build_class_names, wrap_libreyolo_checkpoint
@@ -386,7 +392,7 @@ def test_end2end_must_be_a_bool():
 def test_predict_runs_on_the_smallest_stride_canvas():
     model = _random_model()
     shapes = []
-    model.model.register_forward_pre_hook(lambda mod, args: shapes.append(tuple(args[0].shape)))
+    model.inference_network().register_forward_pre_hook(lambda mod, args: shapes.append(tuple(args[0].shape)))
     model.predict(Image.new("RGB", (1536, 1194)))
     assert shapes == [(1, 3, 512, 640)]
 
@@ -399,3 +405,122 @@ def test_predict_defaults_to_the_official_nms_iou(monkeypatch):
     image = Image.new("RGB", (640, 640))
     assert len(model.predict(image).boxes) == 1
     assert len(model.predict(image, iou=0.7).boxes) == 2
+
+
+# =============================================================================
+# Conv+BatchNorm fusion: the network inference runs
+# =============================================================================
+
+
+def _model_with_trained_batchnorm(**kwargs) -> LibreYOLO26:
+    """Random network whose BatchNorm layers hold non-trivial statistics, so folding them matters."""
+    model = _random_model(**kwargs)
+    generator = torch.Generator().manual_seed(0)
+    with torch.no_grad():
+        for bn in (m for m in model.model.modules() if isinstance(m, torch.nn.BatchNorm2d)):
+            for tensor, low, high in ((bn.running_mean, -0.5, 0.5), (bn.running_var, 0.5, 2.0),
+                                      (bn.weight, 0.5, 1.5), (bn.bias, -0.2, 0.2)):
+                tensor.copy_(torch.empty(tensor.shape).uniform_(low, high, generator=generator))
+    return model
+
+
+def _batchnorms(network: torch.nn.Module) -> int:
+    return sum(isinstance(m, torch.nn.BatchNorm2d) for m in network.modules())
+
+
+def _input(height: int = 128, width: int = 160) -> torch.Tensor:
+    return torch.rand((1, 3, height, width), generator=torch.Generator().manual_seed(1))
+
+
+@pytest.mark.parametrize("end2end", [False, True])
+def test_inference_runs_a_fused_network_that_computes_the_loaded_one(end2end):
+    model = _model_with_trained_batchnorm(end2end=end2end)
+    fused = model.inference_network()
+    assert fused is not model.model
+    assert _batchnorms(model.model) > 0 and _batchnorms(fused) == 0
+    x = _input()
+    with torch.no_grad():
+        ran = model._forward(x)["predictions"]
+        unfused = model.model(x, end2end=end2end)["predictions"]
+    torch.testing.assert_close(ran, fused(x, end2end=end2end)["predictions"], rtol=0, atol=0)
+    torch.testing.assert_close(ran, unfused, rtol=1e-4, atol=1e-3)
+
+
+def test_fusion_leaves_the_checkpoint_network_and_saved_file_unfused(tmp_path):
+    model = _model_with_trained_batchnorm()
+    before = {k: v.clone() for k, v in model.model.state_dict().items()}
+    model.predict(Image.new("RGB", (200, 160)))
+    after = model.model.state_dict()
+    assert before.keys() == after.keys() and all(torch.equal(before[k], after[k]) for k in before)
+
+    saved = torch.load(model.save(str(tmp_path / "LibreYOLO26n.pt")), map_location="cpu", weights_only=False)
+    fresh = LibreYOLO26Model("n")
+    fresh.load_state_dict(saved["model"], strict=True)
+    assert all(torch.equal(saved["model"][k], before[k]) for k in before)
+
+
+def test_fuse_false_runs_the_loaded_network():
+    model = _model_with_trained_batchnorm(fuse=False)
+    assert model.inference_network() is model.model
+    x = _input()
+    with torch.no_grad():
+        torch.testing.assert_close(
+            model._forward(x)["predictions"], model.model(x)["predictions"], rtol=0, atol=0
+        )
+    model.fuse = True
+    assert _batchnorms(model.inference_network()) == 0
+
+
+def test_fuse_must_be_a_bool():
+    with pytest.raises(TypeError, match="fuse"):
+        LibreYOLO26(size="n", device="cpu", fuse=1)
+
+
+def test_fused_network_follows_changes_to_the_loaded_one():
+    model = _model_with_trained_batchnorm()
+    first = model.inference_network()
+    assert model.inference_network() is first  # built once while nothing changes
+    with torch.no_grad():
+        model.model.backbone.stem.bn.running_mean.add_(0.25)
+    rebuilt = model.inference_network()
+    assert rebuilt is not first
+    x = _input()
+    with torch.no_grad():
+        expected = fused_network(model.model)(x)["predictions"]
+        torch.testing.assert_close(rebuilt(x)["predictions"], expected, rtol=0, atol=0)
+        assert not torch.equal(first(x)["predictions"], expected)
+
+
+def test_training_mode_runs_the_loaded_network():
+    model = _model_with_trained_batchnorm()
+    model.model.train()
+    assert model.inference_network() is model.model
+
+
+def test_layer_hooks_see_the_forward_inference_runs():
+    model = _model_with_trained_batchnorm()
+    seen = []
+    model._get_available_layers()["backbone_psa"].register_forward_hook(lambda m, i, o: seen.append(o.shape))
+    model.predict(Image.new("RGB", (320, 320)))
+    assert len(seen) == 1
+
+
+@pytest.mark.parametrize(
+    ("device", "machine", "system", "mkldnn", "channels_last"),
+    [
+        ("cpu", "AMD64", "Windows", True, True),
+        ("cpu", "x86_64", "Linux", True, True),
+        ("cpu", "x86_64", "Linux", False, False),
+        ("cpu", "arm64", "Darwin", True, False),
+        ("cpu", "x86_64", "Darwin", True, False),
+        ("cuda", "x86_64", "Linux", True, False),
+    ],
+)
+def test_fused_network_takes_the_official_memory_layout(monkeypatch, device, machine, system, mkldnn, channels_last):
+    from libreyolo.models.yolo26 import nn as yolo26_nn
+
+    monkeypatch.setattr(yolo26_nn.platform, "machine", lambda: machine)
+    monkeypatch.setattr(yolo26_nn.platform, "system", lambda: system)
+    monkeypatch.setattr(yolo26_nn.torch.backends.mkldnn, "is_available", lambda: mkldnn)
+    expected = torch.channels_last if channels_last else torch.contiguous_format
+    assert official_memory_format(torch.device(device)) == expected

@@ -3,9 +3,10 @@
 Anchor-free detector with two head branches and no distribution focal
 regression. By default it runs as the official predictor and validator do:
 the one-to-many branch with class-aware NMS at their default IoU (0.5 for
-``predict()``, 0.7 for ``val()``). ``end2end=True`` selects the one-to-one
-branch, reduced by top-K selection without NMS (the official
-``predict(nms=False)``). Inference only; ``train()`` and ``export()`` raise.
+``predict()``, 0.7 for ``val()``), on their Conv+BatchNorm-fused network.
+``end2end=True`` selects the one-to-one branch, reduced by top-K selection
+without NMS (the official ``predict(nms=False)``). ``fuse=False`` runs the
+loaded network as it is. Inference only; ``train()`` and ``export()`` raise.
 
 Input: RGB 0-1, centered letterbox with gray (114) padding and the official
 rounding; prediction pads only to the next multiple of 32
@@ -18,6 +19,7 @@ LibreYOLO publishes no YOLO26 weights. Convert an official checkpoint with
 from __future__ import annotations
 
 import re
+from itertools import chain
 from typing import Any, Dict, Optional, Tuple
 
 import torch
@@ -29,7 +31,7 @@ from ...preprocess.yolo26 import Letterbox, preprocess_image, preprocess_numpy
 from ...utils.image_loader import ImageInput
 from ...validation.preprocessors import YOLO26ValPreprocessor
 from ..base import BaseModel
-from .nn import STRIDES, YOLO26_SIZES, LibreYOLO26Model
+from .nn import STRIDES, YOLO26_SIZES, LibreYOLO26Model, fused_network
 
 _STEM_KEY = "backbone.stem.conv.weight"
 _STAGE1_BLOCK_KEY_RE = re.compile(r"backbone\.stage1\.m\.\d+\.cv1\.conv\.weight")
@@ -56,12 +58,20 @@ class LibreYOLO26(BaseModel):
             instead of the default one-to-many branch with NMS. Read at every
             ``predict()`` and ``val()``, so it can also be set on a loaded
             model.
+        fuse: Run inference on the network the official predictor and
+            validator run (see :meth:`inference_network`) rather than on
+            ``self.model`` as loaded. Read at every ``predict()`` and
+            ``val()``, like ``end2end``.
+
+    ``self.model`` always holds the unfused network: checkpoints load into it
+    strictly and :meth:`save` writes it.
 
     Example::
 
         >>> model = LibreYOLO26("LibreYOLO26n.pt", size="n")
         >>> results = model("image.jpg", conf=0.25)
         >>> nms_free = LibreYOLO26("LibreYOLO26n.pt", size="n", end2end=True)
+        >>> unfused = LibreYOLO26("LibreYOLO26n.pt", size="n", fuse=False)
     """
 
     FAMILY = "yolo26"
@@ -126,10 +136,12 @@ class LibreYOLO26(BaseModel):
         device: str = "auto",
         *,
         end2end: bool = False,
+        fuse: bool = True,
         **kwargs,
     ):
-        if not isinstance(end2end, bool):
-            raise TypeError(f"end2end must be True or False, got {end2end!r}")
+        for name, value in (("end2end", end2end), ("fuse", fuse)):
+            if not isinstance(value, bool):
+                raise TypeError(f"{name} must be True or False, got {value!r}")
         super().__init__(
             model_path=model_path,
             size=size,
@@ -138,6 +150,7 @@ class LibreYOLO26(BaseModel):
             **kwargs,
         )
         self.end2end = end2end
+        self.fuse = fuse
         if isinstance(model_path, str):
             self._load_weights(model_path)
 
@@ -162,8 +175,34 @@ class LibreYOLO26(BaseModel):
     def _init_model(self) -> nn.Module:
         return LibreYOLO26Model(size=self.size, nb_classes=self.nb_classes)
 
+    # The fused network and the state of self.model it was built from.
+    _fused: Optional[Tuple[tuple, LibreYOLO26Model]] = None
+
+    def inference_network(self) -> nn.Module:
+        """The network ``predict()`` and ``val()`` run.
+
+        With ``fuse`` (the default) it is :func:`~.nn.fused_network` of
+        ``self.model``: a separate network with every Conv+BatchNorm folded
+        on ``self.model``'s device and laid out as the official predictor and
+        validator do, so its outputs equal theirs. It is built when inference
+        first needs it and again whenever a parameter or buffer of
+        ``self.model`` changes (loading weights, moving devices, editing
+        tensors in place). Without ``fuse``, or while ``self.model`` is in
+        training mode, it is ``self.model`` itself.
+        """
+        if not self.fuse or self.model.training:
+            return self.model
+        tensors = chain(self.model.parameters(), self.model.buffers())
+        state = (self.model, tuple((t.device, t.data_ptr(), t._version) for t in tensors))
+        if self._fused is None or self._fused[0] != state:
+            self._fused = None  # release the stale copy before building the new one
+            self._fused = (state, fused_network(self.model))
+        return self._fused[1]
+
     def _get_available_layers(self) -> Dict[str, nn.Module]:
-        backbone, neck = self.model.backbone, self.model.neck
+        # Hooks on these layers see the forward that inference runs.
+        network = self.inference_network()
+        backbone, neck = network.backbone, network.neck
         return {
             "backbone_stage2": backbone.stage2,
             "backbone_stage3": backbone.stage3,
@@ -198,7 +237,7 @@ class LibreYOLO26(BaseModel):
         )
 
     def _forward(self, input_tensor: torch.Tensor) -> Any:
-        return self.model(input_tensor, end2end=self.end2end)
+        return self.inference_network()(input_tensor, end2end=self.end2end)
 
     def _postprocess(
         self,
