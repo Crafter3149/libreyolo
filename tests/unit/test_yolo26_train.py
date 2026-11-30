@@ -287,3 +287,19 @@ def test_train_writes_a_checkpoint_that_reloads_predicts_and_resumes(tmp_path):
     resumed = trained.train(resume=True, epochs=2, workers=0, device="cpu")
     assert len(resumed["epoch_losses"]) == 1
     assert torch.load(last, map_location="cpu", weights_only=False)["epoch"] == 1
+
+
+@pytest.mark.parametrize(("clip", "expected"), [(0.0, -1.0), (0.5, -0.5)])
+def test_a_step_clips_the_gradient_norm_unless_clipping_is_off(clip, expected):
+    from libreyolo.models.yolo26.trainer import YOLO26Trainer
+
+    trainer = YOLO26Trainer.__new__(YOLO26Trainer)
+    trainer.model = torch.nn.Linear(1, 1, bias=False)
+    torch.nn.init.zeros_(trainer.model.weight)
+    trainer.config = YOLO26Config(clip_max_norm=clip)
+    trainer.scaler, trainer.ema_model = None, None
+    trainer.optimizer = torch.optim.SGD(trainer.model.parameters(), lr=1.0)
+    trainer.model.weight.grad = torch.ones(1, 1)
+    trainer._optimizer_step()
+    assert trainer.model.weight.item() == pytest.approx(expected)
+    assert trainer.model.weight.grad is None

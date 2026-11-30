@@ -184,7 +184,9 @@ class YOLO26Trainer(BaseTrainer):
     def _optimizer_step(self) -> None:
         if self.scaler is not None:
             self.scaler.unscale_(self.optimizer)
-        torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=self._get_clip_max_norm())
+        max_norm = self._get_clip_max_norm()
+        if max_norm > 0:
+            torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=max_norm)
         if self.scaler is not None:
             self.scaler.step(self.optimizer)
             self.scaler.update()
