@@ -219,6 +219,9 @@ CASES = [
         "detect_dataset",
         {"imgsz": 320, "multi_scale": False},
     ),
+    # nbs=4: at batch 4 the default nominal batch (64) would accumulate 16
+    # batches per step and round the profile window past the 3-epoch run.
+    ("yolo26", "LibreYOLO26", "n", None, {}, "detect_dataset", {"imgsz": 320, "nbs": 4}),
 ]
 
 

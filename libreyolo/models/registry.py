@@ -57,12 +57,12 @@ MODEL_GROUPS: dict[str, str] = {
     "efficientnetv2": "g2",
     "domedetr": "g2",
     "vjepa2": "g2",
+    "yolo26": "g2",
     # s - sibling / zero-shot APIs covered separately
     "pe": "s",
     # g3 - inference-only specialists
     "levjepa": "g3",
     "lwdetr": "g3",
-    "yolo26": "g3",
     "riodetrv2": "g3",
     "detr": "g3",
     "deformable_detr": "g3",
