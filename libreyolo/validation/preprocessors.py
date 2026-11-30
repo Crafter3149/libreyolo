@@ -1,5 +1,6 @@
 """Validation preprocessors for different model architectures."""
 
+import math
 from abc import ABC, abstractmethod
 from typing import Tuple
 
@@ -648,18 +649,60 @@ class YOLO9E2EValPreprocessor(YOLO9ValPreprocessor):
     """
 
 
-class YOLO26ValPreprocessor(YOLO9ValPreprocessor):
-    """YOLO26: the YOLO9 recipe (gray 114 letterbox, RGB, 0-1) with the pad
-    always centered, as the official models are evaluated."""
+class YOLO26ValPreprocessor(BaseValPreprocessor):
+    """YOLO26: the official validator's letterbox on LibreYOLO's fixed canvas.
 
-    def __init__(
-        self,
-        img_size: Tuple[int, int],
-        max_labels: int = 120,
-        pad_value: int = 114,
-        letterbox_pad: str | None = "center",
-    ):
-        super().__init__(img_size, max_labels, pad_value=pad_value, letterbox_pad=letterbox_pad)
+    From the original image: each side resized to ``ceil(side * ratio)``
+    (capped at the input size) bilinearly, centered on a gray (114) canvas,
+    BGR to RGB, 0-1. The official validator pads each batch to its own
+    stride-aligned rectangle instead; LibreYOLO batches every image on the
+    ``img_size`` canvas.
+    """
+
+    @staticmethod
+    def letterbox(height: int, width: int, input_size):
+        """The placement of a ``height x width`` image on the validation canvas."""
+        from libreyolo.preprocess.yolo26 import Letterbox
+
+        return Letterbox.fit(height, width, input_size, round_side=math.ceil)
+
+    @property
+    def normalize(self) -> bool:
+        return True
+
+    @property
+    def uses_letterbox(self) -> bool:
+        return True
+
+    @property
+    def wants_unresized_image(self) -> bool:
+        return True
+
+    def letterbox_scale(
+        self, orig_h: int, orig_w: int, imgsz: int
+    ) -> Tuple[float, float, float]:
+        # The validator undoes both sides of the targets with one ratio; the
+        # targets below are placed with the same one, so the trip is exact.
+        placement = self.letterbox(orig_h, orig_w, imgsz)
+        top, left = placement.pad
+        return min(placement.ratio), float(left), float(top)
+
+    def __call__(
+        self, img: np.ndarray, targets: np.ndarray, input_size: Tuple[int, int]
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        placement = self.letterbox(*img.shape[:2], input_size)
+        canvas = placement.apply(img)[:, :, ::-1]  # BGR -> RGB
+        canvas = np.ascontiguousarray(canvas.transpose(2, 0, 1), dtype=np.float32) / 255.0
+
+        # wants_unresized_image: labels arrive in original pixels.
+        boxes = np.zeros((0, 5), dtype=np.float32)
+        if len(targets) > 0:
+            ratio, left, top = self.letterbox_scale(*img.shape[:2], input_size)
+            boxes = np.array(targets, dtype=np.float32)
+            boxes[:, :4] *= ratio
+            boxes[:, [0, 2]] += left
+            boxes[:, [1, 3]] += top
+        return canvas, self._pad_targets(boxes, min(len(boxes), self.max_labels))
 
 
 class DarknetValPreprocessor(YOLO9ValPreprocessor):

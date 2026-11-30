@@ -3328,7 +3328,15 @@
       "l": 640,
       "x": 640
     },
-    "task_sizes": {},
+    "task_sizes": {
+      "detect": {
+        "n": 640,
+        "s": 640,
+        "m": 640,
+        "l": 640,
+        "x": 640
+      }
+    },
     "export_override": "blocked",
     "optional_extra": null,
     "available": true,

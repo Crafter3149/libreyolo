@@ -533,6 +533,7 @@ Faster R-CNN / TorchVision (BSD-3-Clause)
 
 YOLO26 / Ultralytics architecture (AGPL-3.0 upstream; fork-only)
     Path:    libreyolo/models/yolo26/,
+             libreyolo/preprocess/yolo26.py,
              libreyolo/postprocess/yolo26.py
     Notice:  libreyolo/models/yolo26/NOTICE
     Source:  https://github.com/ultralytics/ultralytics (ultralytics 8.4.222)
