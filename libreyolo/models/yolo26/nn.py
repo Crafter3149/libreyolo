@@ -336,15 +336,16 @@ class YOLO26Head(nn.Module):
 
     @staticmethod
     def decode(raw: Sequence[Tensor]) -> Tensor:
-        """``(B, 4 + nc, A)``: xyxy boxes in input pixels, then sigmoid scores."""
+        """``(B, 4 + nc, A)``: xyxy boxes in input pixels, then sigmoid scores.
+
+        The cell grid is computed from each level's map, so a traced graph
+        takes the device, dtype and size of the input it runs on.
+        """
         centers, strides = [], []
         for level, stride in zip(raw, STRIDES):
-            height, width = level.shape[-2:]
-            ys = torch.arange(height, device=level.device, dtype=level.dtype) + 0.5
-            xs = torch.arange(width, device=level.device, dtype=level.dtype) + 0.5
-            grid_y, grid_x = torch.meshgrid(ys, xs, indexing="ij")
-            centers.append(torch.stack((grid_x, grid_y)).flatten(1))
-            strides.append(torch.full((1, height * width), float(stride), device=level.device, dtype=level.dtype))
+            plane = torch.ones_like(level[0, :1])  # (1, H, W)
+            centers.append(torch.cat((plane.cumsum(2) - 0.5, plane.cumsum(1) - 0.5)).flatten(1))
+            strides.append((plane * stride).flatten(1))
         center = torch.cat(centers, dim=1)
         stride = torch.cat(strides, dim=1)
         flat = torch.cat([level.flatten(2) for level in raw], dim=2)
