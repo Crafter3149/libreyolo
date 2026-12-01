@@ -2590,7 +2590,9 @@ class BaseBackend(ABC):
     ):
         """YOLO26 detections through the native postprocess: NMS or top-K, as
         the export's head branch needs, then the restore through the
-        ``Letterbox`` the input was drawn with."""
+        ``Letterbox`` the input was drawn with. It runs on the backend's CUDA
+        device, as native inference postprocesses where the network ran: in
+        float32 the restore and NMS can differ by an ulp between devices."""
         from ..postprocess.yolo26 import postprocess as yolo26_postprocess
         from ..preprocess.yolo26 import Letterbox
 
@@ -2599,8 +2601,11 @@ class BaseBackend(ABC):
                 "YOLO26 outputs are restored through the Letterbox the input was "
                 f"drawn with, got {type(letterbox).__name__}"
             )
+        output = torch.from_numpy(np.asarray(all_outputs[0])[:1])
+        if _is_pytorch_cuda_device(self.device) and torch.cuda.is_available():
+            output = output.to(self.device)
         det = yolo26_postprocess(
-            torch.from_numpy(np.asarray(all_outputs[0])[:1]),
+            output,
             conf_thres=conf,
             iou_thres=iou,
             letterbox=letterbox,
