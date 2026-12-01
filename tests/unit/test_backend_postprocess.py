@@ -160,9 +160,8 @@ def test_rfdetr_backend_skips_generic_nms():
     assert len(result.boxes) == 2
 
 
-@pytest.mark.parametrize("family", ["yolo9_e2e", "yolo26"])
-def test_one_to_one_backend_skips_generic_nms(family):
-    backend = _DummyBackend(family)
+def test_one_to_one_backend_skips_generic_nms():
+    backend = _DummyBackend("yolo9_e2e")
 
     boxes = np.array([[0, 0, 10, 10], [0, 0, 10, 10]], dtype=np.float32)
     scores = np.array([0.9, 0.8], dtype=np.float32)
@@ -182,9 +181,8 @@ def test_one_to_one_backend_skips_generic_nms(family):
     assert len(result.boxes) == 2
 
 
-@pytest.mark.parametrize("family", ["yolo9_e2e", "yolo26"])
-def test_one_to_one_backend_uses_native_topk_anchor_ranking(family):
-    backend = _DummyBackend(family)
+def test_one_to_one_backend_uses_native_topk_anchor_ranking():
+    backend = _DummyBackend("yolo9_e2e")
     output = np.zeros((1, 6, 3), dtype=np.float32)
     output[0, :4, :] = np.array(
         [

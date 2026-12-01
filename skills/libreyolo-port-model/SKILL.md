@@ -1206,6 +1206,8 @@ Conditional:
 | `libreyolo/training/ema.py` | EMA decay needs runtime change (`set_decay`) |
 | `libreyolo/backends/base.py`, `tensorrt.py` | output shape diverges from YOLO-grid (DETR) |
 | `libreyolo/backends/base.py:_is_nms_free_family` | family is NMS-free (DETR or yolo9_e2e-style hybrid) |
+| `libreyolo/backends/base.py:_build_result` (`native_nms_done`) | the backend parser runs the family's own postprocess, NMS included, so the generic pass must not run again (RTMDet-Ins, YOLO26) |
+| `Libre<Family>.EXPORT_OPTIONS` | the family takes an export option the formats do not (YOLO26 `canvas`); the exporter accepts it for that family only |
 | `libreyolo/__init__.py` lazy import via `__getattr__` | family has heavy/optional runtime dep (RF-DETR pattern) |
 | `libreyolo/export/exporter.py` | needs `_model_context` branch (D-FINE has one) |
 | `libreyolo/export/onnx.py` | output count differs from 1 or 3 |

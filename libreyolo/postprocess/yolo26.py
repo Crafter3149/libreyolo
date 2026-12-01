@@ -28,6 +28,9 @@ torch = lazy_module("torch")
 
 # Most candidates handed to NMS, highest scores first.
 NMS_PRE = 30000
+# NMS IoU thresholds the official YOLO26 predictor and validator default to.
+PREDICT_IOU = 0.5
+VAL_IOU = 0.7
 
 
 def _empty() -> Dict:
@@ -125,4 +128,4 @@ def postprocess(
     }
 
 
-__all__ = ["NMS_PRE", "postprocess"]
+__all__ = ["NMS_PRE", "PREDICT_IOU", "VAL_IOU", "postprocess"]

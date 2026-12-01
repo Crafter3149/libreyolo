@@ -335,6 +335,10 @@ def _read_runtime_metadata(meta: dict) -> dict[str, Any]:
         runtime_meta["letterbox_pad"] = str(meta["letterbox_pad"])
     if meta.get("channels") not in (None, ""):
         runtime_meta["channels"] = int(meta["channels"])
+    # YOLO26 head branch and canvas policy, parsed by BaseBackend.__init__.
+    for key in ("end2end", "canvas", "stride"):
+        if meta.get(key) is not None:
+            runtime_meta[key] = meta[key]
     return runtime_meta
 
 
@@ -501,7 +505,6 @@ def _is_nms_free_family(model_family: Optional[str]) -> bool:
         "rtdetrv2",
         "rtdetrv4",
         "yolo9_e2e",
-        "yolo26",
     }
 
 
@@ -644,6 +647,9 @@ class BaseBackend(ABC):
         offset_deg: float | None = None,
         letterbox_pad: str | None = None,
         channels: int | str | None = None,
+        end2end: bool | str | None = None,
+        canvas: str | None = None,
+        stride: int | str | None = None,
     ):
         self.model_path = model_path
         from ..utils.input_channels import validate_channels
@@ -701,6 +707,12 @@ class BaseBackend(ABC):
         self.norm_std = tuple(norm_std or legacy.get("norm_std", _IMAGENET_STD))
         self.resize_mode = resize_mode or legacy.get("resize_mode", "center_crop")
         self.letterbox_pad = _validate_letterbox_pad(letterbox_pad)
+        # A YOLO26 export holds one head branch and expects one canvas policy.
+        self.yolo26 = None
+        if model_family == "yolo26":
+            from ..models.yolo26.export import read_runtime
+
+            self.yolo26 = read_runtime(end2end, canvas, stride)
         # Set by backends that load a model with NMS baked into the graph; such
         # models emit final (1, max_det, 6) detections instead of raw tensors.
         if not hasattr(self, "embedded_nms"):
@@ -998,6 +1010,16 @@ class BaseBackend(ABC):
                 else max(effective_imgsz)
             )
             return _y7_pre(image, input_size=sz, color_format=color_format)
+        elif self.model_family == "yolo26":
+            from ..preprocess.yolo26 import preprocess_image as _y26_pre
+
+            # The ratio slot carries the Letterbox; _parse_yolo26 restores through it.
+            return _y26_pre(
+                image,
+                input_size=effective_imgsz,
+                color_format=color_format,
+                stride=self.yolo26.letterbox_stride,
+            )
         else:
             tensor, img, size = preprocess_image(
                 image,
@@ -1554,8 +1576,12 @@ class BaseBackend(ABC):
         ratio: float | None = None,
         iou: float = 0.45,
         max_det: int = 300,
+        multi_label: bool = False,
     ):
-        """Parse raw outputs into boxes, scores, classes, masks, OBB, and keypoints."""
+        """Parse raw outputs into boxes, scores, classes, masks, OBB, and keypoints.
+
+        ``multi_label`` is read by YOLO26 only, as by its native postprocess.
+        """
         orig_w, orig_h = original_size
 
         if getattr(self, "embedded_nms", False):
@@ -1815,6 +1841,11 @@ class BaseBackend(ABC):
                 )
             boxes, scores, cls = self._parse_rtmdet(
                 all_outputs, effective_imgsz, orig_w, orig_h, conf, ratio
+            )
+            return boxes, scores, cls, None
+        elif self.model_family == "yolo26":
+            boxes, scores, cls = self._parse_yolo26(
+                all_outputs, original_size, conf, ratio, iou, max_det, multi_label
             )
             return boxes, scores, cls, None
         else:
@@ -2554,6 +2585,43 @@ class BaseBackend(ABC):
         valid = (boxes[:, 2] > boxes[:, 0]) & (boxes[:, 3] > boxes[:, 1])
         return boxes[valid], scores[valid], class_ids[valid]
 
+    def _parse_yolo26(
+        self, all_outputs, original_size, conf, letterbox, iou, max_det, multi_label
+    ):
+        """YOLO26 detections through the native postprocess: NMS or top-K, as
+        the export's head branch needs, then the restore through the
+        ``Letterbox`` the input was drawn with. It runs on the backend's CUDA
+        device, as native inference postprocesses where the network ran: in
+        float32 the restore and NMS can differ by an ulp between devices."""
+        from ..postprocess.yolo26 import postprocess as yolo26_postprocess
+        from ..preprocess.yolo26 import Letterbox
+
+        if not isinstance(letterbox, Letterbox):
+            raise TypeError(
+                "YOLO26 outputs are restored through the Letterbox the input was "
+                f"drawn with, got {type(letterbox).__name__}"
+            )
+        output = torch.from_numpy(np.asarray(all_outputs[0])[:1])
+        if _is_pytorch_cuda_device(self.device) and torch.cuda.is_available():
+            output = output.to(self.device)
+        det = yolo26_postprocess(
+            output,
+            conf_thres=conf,
+            iou_thres=iou,
+            letterbox=letterbox,
+            original_size=original_size,
+            max_det=max_det,
+            end2end=self.yolo26.end2end,
+            multi_label=multi_label,
+        )
+        if det["num_detections"] == 0:
+            return (
+                np.zeros((0, 4), dtype=np.float32),
+                np.zeros((0,), dtype=np.float32),
+                np.zeros((0,), dtype=np.int64),
+            )
+        return det["boxes"].numpy(), det["scores"].numpy(), det["classes"].numpy()
+
     def _parse_yolo9(
         self,
         all_outputs,
@@ -2592,7 +2660,7 @@ class BaseBackend(ABC):
         if self.task == "pose" and len(all_outputs) >= 2:
             keypoints_all = np.asarray(all_outputs[1][0], dtype=np.float32)
 
-        if self.model_family in ("yolo9_e2e", "yolo26") and self.task == "detect":
+        if self.model_family == "yolo9_e2e" and self.task == "detect":
             # NMS-free one-to-one head: keep the max_det best (anchor, class)
             # pairs of the flattened (N, nc) score matrix, highest first,
             # then apply the confidence threshold. No NMS runs afterwards.
@@ -4340,10 +4408,12 @@ class BaseBackend(ABC):
                 reading_order=_order_tensor(reading_order),
             )
 
-        # RTMDet-Ins outputs come from the native postprocess, which already ran
-        # NMS on the padded canvas; a second pass on the boxes clamped to the
-        # image can drop boxes native predict keeps.
-        native_nms_done = self.model_family == "rtmdet" and self.task == "segment"
+        # RTMDet-Ins and YOLO26 outputs come from the native postprocess, which
+        # already ran NMS (or YOLO26's top-K) on the canvas; a second pass on
+        # the boxes clamped to the image can drop boxes native predict keeps.
+        native_nms_done = (
+            self.model_family == "rtmdet" and self.task == "segment"
+        ) or self.model_family == "yolo26"
         if obb is None and not native_nms_done and not _is_nms_free_family(self.model_family):
             # YOLO9 needs class-aware NMS so multi-label detections
             # on a shared anchor (same box, different class) survive, matching
@@ -4571,6 +4641,11 @@ class BaseBackend(ABC):
         if self.model_family in ("tinyformer", "gtr"):
             return DEIMv2DINOValPreprocessor(img_size=_imgsz_hw(img_size))
 
+        if self.model_family == "yolo26":
+            from ..validation.preprocessors import YOLO26ValPreprocessor
+
+            return YOLO26ValPreprocessor(img_size=_imgsz_hw(img_size))
+
         preprocessor_cls = {
             "deim": DEIMValPreprocessor,
             "deformable_detr": DeformableDETRValPreprocessor,
@@ -4651,6 +4726,15 @@ class BaseBackend(ABC):
                 "Real-ESRGAN exports only."
             )
         return effective
+
+    def _default_iou(self, step: str) -> float:
+        """NMS IoU of ``predict`` or ``val`` when the caller gives none: the
+        family's native default."""
+        if self.model_family == "yolo26":
+            from ..postprocess.yolo26 import PREDICT_IOU, VAL_IOU
+
+            return PREDICT_IOU if step == "predict" else VAL_IOU
+        return 0.45 if step == "predict" else 0.6
 
     def _check_fixed_input_size(self, blob, runtime: str) -> None:
         """Name both sizes when a fixed-shape export gets another input size.
@@ -4792,6 +4876,7 @@ class BaseBackend(ABC):
             ratio=ratio,
             iou=iou_thres,
             max_det=max_det,
+            multi_label=bool(kwargs.get("multi_label", False)),
         )
         boxes, max_scores, class_ids, masks, obb, keypoints = (
             self._unpack_parsed_outputs(parsed)
@@ -4832,7 +4917,7 @@ class BaseBackend(ABC):
         batch: int = 16,
         imgsz: ImageSize | None = None,
         conf: float = 0.001,
-        iou: float = 0.6,
+        iou: float | None = None,
         workers: int = 4,
         allow_download_scripts: bool = False,
         device: str | None = None,
@@ -4867,6 +4952,8 @@ class BaseBackend(ABC):
             raise ValueError(
                 "Augmented validation is not supported for exported backends"
             )
+        if iou is None:
+            iou = self._default_iou("val")
         if imgsz is None:
             imgsz = self._get_input_size()
         imgsz = self._resolve_predict_imgsz(imgsz)
@@ -4972,6 +5059,16 @@ class BaseBackend(ABC):
             from ..models.fcos.validator import FCOSValidator
 
             validator_cls = FCOSValidator
+        elif self.model_family == "yolo26":
+            from functools import partial
+
+            from ..models.yolo26.validator import YOLO26Validator
+
+            # The official batches, each on its own canvas, when the export
+            # takes any stride-multiple canvas; the imgsz square otherwise.
+            validator_cls = partial(
+                YOLO26Validator, rect=self.yolo26.canvas == "stride"
+            )
         else:
             validator_cls = DetectionValidator
         validator = validator_cls(model=self, config=config)
@@ -5520,7 +5617,7 @@ class BaseBackend(ABC):
         ] = None,
         *,
         conf: float = 0.25,
-        iou: float = 0.45,
+        iou: float | None = None,
         imgsz: Optional[ImageSize] = None,
         device: str | None = None,
         classes: Optional[List[int]] = None,
@@ -5541,8 +5638,11 @@ class BaseBackend(ABC):
 
         ``agnostic_nms`` keeps only the highest-scoring box among boxes that
         overlap above ``iou``, whatever their classes, exactly as native
-        ``predict()`` does (detect, segment, pose and OBB).
+        ``predict()`` does (detect, segment, pose and OBB). Without ``iou``,
+        the family's native default applies (0.45; YOLO26 0.5).
         """
+        if iou is None:
+            iou = self._default_iou("predict")
         if agnostic_nms and check_agnostic_nms(True, getattr(self, "task", None)):
             # Re-enter with the request held in a context variable instead of
             # an argument (see _AGNOSTIC_NMS).

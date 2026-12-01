@@ -149,6 +149,18 @@ def test_decode_uses_row_major_cell_order():
     assert centers_y.tolist() == [0.5, 0.5, 0.5, 1.5, 1.5, 1.5]
 
 
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="no CUDA"))])
+def test_cpu_trace_runs_at_other_canvases_and_devices(device):
+    model = LibreYOLO26Model("n").eval()
+    model.head.export = True
+    with torch.no_grad():
+        traced = torch.jit.trace(model, torch.rand(1, 3, 64, 64), check_trace=False)
+        model.to(device)
+        traced.to(device)
+        x = torch.rand(1, 3, 96, 64, device=device)
+        torch.testing.assert_close(traced(x), model(x))
+
+
 @pytest.mark.parametrize(
     ("official", "native"),
     [
@@ -223,11 +235,6 @@ def test_factory_autoconverts_an_official_state_dict(tmp_path):
     model = LibreYOLO(str(path), device="cpu")
     assert type(model) is LibreYOLO26
     assert model.size == "n"
-
-
-def test_export_is_not_supported():
-    with pytest.raises(NotImplementedError):
-        LibreYOLO26(size="n", device="cpu").export(format="onnx")
 
 
 def test_missing_weights_point_to_the_converter():
