@@ -123,13 +123,17 @@ def _to_uint8(x: torch.Tensor) -> torch.Tensor:
 # =============================================================================
 
 
-def reference_predict(official: str, coco: Path, n: int, seed: int, device: str, out: str) -> None:
+def reference_predict(
+    official: str, coco: Path, n: int, seed: int, device: str, out: str, rect: bool | None = None
+) -> None:
     import ultralytics
     from ultralytics import YOLO
 
     _fp32_only()
     files = _select_images(coco, n, seed)
-    calls = {"default": {}, "end2end": {"nms": False}}
+    # rect=False: every image on the imgsz square instead of the smallest stride canvas.
+    extra = {} if rect is None else {"rect": rect}
+    calls = {"default": {**extra}, "end2end": {"nms": False, **extra}}
     seen: dict = {}
     rows = []
     settings = {}
@@ -650,6 +654,7 @@ def main() -> int:
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--device", default="cpu")
     p.add_argument("--out", required=True)
+    p.add_argument("--rect", type=_bool, default=None, help="false: every image on the imgsz square")
     p = steps.add_parser("compare-predict", help="LibreYOLO26 predict() against a reference bundle")
     p.add_argument("--bundle", required=True)
     p.add_argument("--weights", required=True)
@@ -687,7 +692,7 @@ def main() -> int:
     p.add_argument("predictions", nargs="+")
     args = parser.parse_args()
     if args.step == "reference-predict":
-        reference_predict(args.official, args.coco, args.n, args.seed, args.device, args.out)
+        reference_predict(args.official, args.coco, args.n, args.seed, args.device, args.out, args.rect)
     elif args.step == "compare-predict":
         return compare_predict(args.bundle, args.weights, args.device, args.json_out, args.threads, args.fuse)
     elif args.step == "reference-val":
