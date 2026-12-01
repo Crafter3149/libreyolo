@@ -109,8 +109,19 @@ _add("blocked", ("gtr",), ("segment",),
      tuple(fmt for fmt in EXPORT_FORMATS if fmt not in ("onnx", "torchscript")),
      reason="GTR currently implements only portable ONNX and TorchScript export.")
 
-_add("blocked", ("yolo26",), ("detect",), EXPORT_FORMATS,
-     reason="YOLO26 has no export path or runtime parity yet.")
+_add("validated", ("yolo26",), ("detect",), ("onnx", "torchscript"),
+     reason=(
+         "Exported predictions match inference_network() and backend predict() "
+         "matches native predict() for both head branches and both canvas "
+         "policies: tests/unit/test_yolo26_export.py, weights/parity_yolo26_export.py."
+     ),
+     constraint=(
+         "FP32; fixed imgsz square or canvas='stride' (ONNX dynamic height and "
+         "width); backend postprocess needs torch and torchvision"
+     ))
+_add("blocked", ("yolo26",), ("detect",),
+     tuple(fmt for fmt in EXPORT_FORMATS if fmt not in ("onnx", "torchscript")),
+     reason="YOLO26 export to this format has not been run or measured; ONNX and TorchScript have.")
 
 # Existing parity-backed paths. New validated rows must land with a parity test.
 _add(

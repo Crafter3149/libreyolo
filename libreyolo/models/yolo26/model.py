@@ -7,7 +7,8 @@ the one-to-many branch with class-aware NMS at their default IoU (0.5 for
 ``end2end=True`` selects the one-to-one branch, reduced by top-K selection
 without NMS (the official ``predict(nms=False)``). ``fuse=False`` runs the
 loaded network as it is. ``train()`` trains both branches with the official
-YOLO26 loss, optimizer and schedule (:mod:`.trainer`); ``export()`` raises.
+YOLO26 loss, optimizer and schedule (:mod:`.trainer`). ``export()`` writes
+that network to ONNX or TorchScript (:mod:`.export`).
 
 Input: RGB 0-1, centered letterbox with gray (114) padding and the official
 rounding; prediction pads only to the next multiple of 32, validation gives
@@ -30,7 +31,7 @@ import torch
 import torch.nn as nn
 from PIL import Image
 
-from ...postprocess.yolo26 import postprocess
+from ...postprocess.yolo26 import PREDICT_IOU, VAL_IOU, postprocess
 from ...preprocess.yolo26 import Letterbox, preprocess_image, preprocess_numpy
 from ...training.callbacks import TrainCallbacks
 from ...training.ddp_spawn import ddp_aware
@@ -48,9 +49,6 @@ _UNPUBLISHED_REASON = (
     "Convert an official yolo26 checkpoint with weights/convert_yolo26_weights.py "
     "and load the converted file by path."
 )
-# NMS IoU thresholds the official YOLO26 predictor and validator default to.
-PREDICT_IOU = 0.5
-VAL_IOU = 0.7
 _TRAIN_DEFAULTS = YOLO26Config()
 
 
@@ -437,15 +435,31 @@ class LibreYOLO26(BaseModel):
         return results
 
     # =====================================================================
-    # Unsupported workflows
+    # Export
     # =====================================================================
 
-    def export(self, format: str = "onnx", **kwargs) -> str:
-        raise NotImplementedError(
-            "YOLO26 export is not supported yet: exported runtimes have no "
-            "YOLO26 preprocessing or NMS-free postprocessing wired and no "
-            "export parity has been measured."
-        )
+    # Export options the exporter accepts for this family besides its own.
+    EXPORT_OPTIONS = frozenset({"canvas"})
+
+    def export(self, format: str = "onnx", *, canvas: str = "fixed", **kwargs) -> str:
+        """Export to ONNX or TorchScript (:meth:`BaseModel.export` options).
+
+        The graph is :meth:`inference_network` (the unfused network with
+        ``fuse=False``) holding the branch ``end2end`` selects now, and
+        returns the decoded predictions; the backend that loads the file runs
+        this family's NMS or top-K selection and letterbox restore, reading
+        the branch, the canvas policy, the stride and the class names from
+        the file's metadata (:mod:`.export`).
+
+        Args:
+            canvas: ``"fixed"`` letterboxes every image onto the ``imgsz``
+                square (a fixed-shape ONNX graph); ``"stride"`` onto the
+                smallest multiple of 32 holding the image, as ``predict()``
+                does (an ONNX graph with dynamic height and width).
+        """
+        from .export import check_canvas
+
+        return super().export(format=format, canvas=check_canvas(canvas), **kwargs)
 
 
 __all__ = ["LibreYOLO26"]

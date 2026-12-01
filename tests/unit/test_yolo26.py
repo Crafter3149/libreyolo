@@ -237,11 +237,6 @@ def test_factory_autoconverts_an_official_state_dict(tmp_path):
     assert model.size == "n"
 
 
-def test_export_is_not_supported():
-    with pytest.raises(NotImplementedError):
-        LibreYOLO26(size="n", device="cpu").export(format="onnx")
-
-
 def test_missing_weights_point_to_the_converter():
     with pytest.raises(FileNotFoundError, match="convert_yolo26_weights.py"):
         LibreYOLO26.get_download_url("LibreYOLO26n.pt")

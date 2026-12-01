@@ -185,6 +185,9 @@ class OnnxBackend(BaseBackend):
             **classify_eval_kwargs(runtime_metadata),
             letterbox_pad=runtime_metadata.get("letterbox_pad"),
             channels=runtime_metadata.get("channels"),
+            end2end=runtime_metadata.get("end2end"),
+            canvas=runtime_metadata.get("canvas"),
+            stride=runtime_metadata.get("stride"),
             num_bins=(
                 int(runtime_metadata["num_bins"])
                 if runtime_metadata.get("num_bins")

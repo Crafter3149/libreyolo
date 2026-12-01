@@ -173,6 +173,15 @@ def _letterbox_pad_metadata(model) -> dict:
     return {"letterbox_pad": normalize_letterbox_pad(pad)}
 
 
+def _family_runtime_metadata(model, options: dict) -> dict:
+    """Keys only one family's exported runtime reads (YOLO26: branch, canvas, stride)."""
+    if model._get_model_name() != "yolo26":
+        return {}
+    from ..models.yolo26.export import export_metadata
+
+    return export_metadata(model, canvas=options.get("canvas", "fixed"))
+
+
 def _pose_keypoint_shape_metadata(model) -> dict:
     num_keypoints = getattr(
         model, "num_keypoints", getattr(model, "POSE_NUM_KEYPOINTS", "")
@@ -1808,7 +1817,9 @@ class BaseExporter(ABC):
         # (reconstructing fp32 masters, enabling export mode) also wait for
         # every request rejection.
         pre_trace_hook = kwargs.pop("_pre_trace_hook", None)
-        unknown = sorted(set(kwargs) - self._accepted_export_kwargs())
+        # A family may declare options of its own (LibreYOLO26: canvas).
+        family_options = set(getattr(self.model, "EXPORT_OPTIONS", ()))
+        unknown = sorted(set(kwargs) - self._accepted_export_kwargs() - family_options)
         if unknown:
             warnings.warn(
                 f"Unknown {self.format_name} export arguments (ignored): {unknown}",
@@ -2469,6 +2480,13 @@ class BaseExporter(ABC):
 
             nn_model = YOLO7ExportWrapper(nn_model).to(device)
             nn_model.eval()
+            dfine_wrapped = True
+        elif family == "yolo26":
+            from ..models.yolo26.export import export_graph
+
+            # The network predict() runs, built on a copy, with the head branch
+            # the model's end2end selects; it returns the predictions tensor.
+            nn_model = export_graph(self.model).to(device)
             dfine_wrapped = True
         elif family in {"yolonas", "ppyoloe"}:
             # Both heads return ``(decoded, raw)`` in eval; the wrapper keeps
@@ -3197,6 +3215,8 @@ class OnnxExporter(BaseExporter):
                 meta["nms_raw_output"] = "true"
             if deepstream:
                 meta["deepstream"] = "true"
+            for key, value in _family_runtime_metadata(self.model, kwargs).items():
+                meta[key] = str(value).lower() if isinstance(value, bool) else str(value)
             return meta
 
         from ..utils.input_channels import model_channels
@@ -3317,6 +3337,7 @@ class TorchScriptExporter(BaseExporter):
         # fixed-shape anyway: pin the grid as constants, which
         # torch.jit.load(map_location=...) moves with the weights.
         restore = _freeze_anchor_grid(nn_model, dummy)
+        metadata = {**metadata, **_family_runtime_metadata(self.model, kwargs)}
         try:
             return export_torchscript(
                 nn_model, dummy, output_path=output_path, metadata=metadata

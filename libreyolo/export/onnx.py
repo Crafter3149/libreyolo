@@ -627,6 +627,14 @@ def export_onnx(
         dynamic_axes = (
             {"images": {0: "batch"}, "output": {0: "batch"}} if dynamic else None
         )
+        if model_family == "yolo26" and metadata.get("canvas") == "stride":
+            # Each image on its own stride-multiple canvas: the height, width
+            # and anchor count vary as well.
+            batch_axis = {0: "batch"} if dynamic else {}
+            dynamic_axes = {
+                "images": {**batch_axis, 2: "height", 3: "width"},
+                "output": {**batch_axis, 2: "anchors"},
+            }
 
     input_names = ["input"] if model_family == "rfdetr" else ["images"]
     return _export_onnx_graph(
