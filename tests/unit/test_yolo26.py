@@ -34,7 +34,7 @@ from libreyolo.models.yolo26.nn import (
     fused_network,
     official_memory_format,
 )
-from libreyolo.postprocess.yolo26 import postprocess
+from libreyolo.postprocess.yolo26 import PREDICT_MASKS, VAL_MASKS, canvas_masks, postprocess
 from libreyolo.preprocess.yolo26 import Letterbox, ValBatch, val_batches, val_letterbox
 from libreyolo.utils.serialization import build_class_names, wrap_libreyolo_checkpoint
 from libreyolo.validation.preprocessors import YOLO26ValPreprocessor
@@ -815,3 +815,131 @@ def test_val_draws_each_batch_on_its_canvas_and_restores_through_it(tmp_path, mo
 def test_val_rect_must_be_a_bool(tmp_path):
     with pytest.raises(TypeError, match="rect"):
         _random_model().val(data=str(tmp_path / "data.yaml"), rect="no")
+
+
+# =============================================================================
+# Segmentation postprocessing: canvas masks, the mask rules, the letterbox restore
+# =============================================================================
+
+
+def _seg_output(boxes_scores, coefficients, protos):
+    """A decoded segmentation output: ``(1, 4 + nc + 32, A)`` predictions and ``(1, 32, Hp, Wp)`` prototypes."""
+    predictions = torch.cat((torch.as_tensor(boxes_scores, dtype=torch.float32).T, torch.as_tensor(coefficients, dtype=torch.float32).T))
+    return {"predictions": predictions[None], "protos": torch.as_tensor(protos, dtype=torch.float32)[None]}
+
+
+def _one_hot_protos(height: int = 8, width: int = 8) -> torch.Tensor:
+    """Prototype 0 is +1 on the left half and -1 on the right half; the others are 0."""
+    protos = torch.zeros(NUM_MASKS, height, width)
+    protos[0, :, : width // 2] = 1.0
+    protos[0, :, width // 2 :] = -1.0
+    return protos
+
+
+def test_canvas_mask_is_the_positive_upsampled_sum_inside_the_box():
+    protos = _one_hot_protos()  # canvas 32 x 32
+    coefficients = torch.zeros(2, NUM_MASKS)
+    coefficients[0, 0] = 1.0  # left half positive
+    coefficients[1, 0] = -1.0  # right half positive
+    boxes = torch.tensor([[2.0, 4.0, 30.0, 20.0], [0.0, 0.0, 32.0, 32.0]])
+    masks = canvas_masks(protos, coefficients, boxes)
+    assert masks.shape == (2, 32, 32) and masks.dtype == torch.uint8
+    expected = torch.zeros(2, 32, 32, dtype=torch.uint8)
+    expected[0, 4:20, 2:16] = 1  # left half, inside the box
+    expected[1, :, 16:] = 1
+    assert torch.equal(masks, expected)
+
+
+def test_canvas_masks_do_not_depend_on_the_chunk_size(monkeypatch):
+    import libreyolo.postprocess.yolo26 as post
+
+    generator = torch.Generator().manual_seed(0)
+    protos = torch.randn(NUM_MASKS, 16, 20, generator=generator)
+    coefficients = torch.randn(7, NUM_MASKS, generator=generator)
+    boxes = torch.tensor([[3.0, 5.0, 70.0, 60.0]]).repeat(7, 1)
+    whole = canvas_masks(protos, coefficients, boxes)
+    monkeypatch.setattr(post, "MASK_CHUNK_PIXELS", 1)
+    assert torch.equal(post.canvas_masks(protos, coefficients, boxes), whole)
+
+
+def test_restore_masks_cuts_the_drawn_span_and_resizes_it():
+    letterbox = Letterbox.fit(20, 40, 32)  # resized (16, 32) on the 32 x 32 canvas, pad (8, 0)
+    assert (letterbox.resized, letterbox.pad) == ((16, 32), (8, 0))
+    canvas = torch.zeros(1, 32, 32, dtype=torch.uint8)
+    canvas[0, 8:24, :16] = 1  # the left half of the drawn image
+    restored = letterbox.restore_masks(canvas)
+    assert restored.shape == (1, 20, 40) and restored.dtype == torch.float32
+    assert torch.equal(restored[0, :, :19] > 0.5, torch.ones(20, 19, dtype=torch.bool))
+    assert not (restored[0, :, 21:] > 0).any()
+    # A span already at the original size is returned unchanged.
+    same = Letterbox.fit(16, 32, 32)
+    assert torch.equal(same.restore_masks(canvas), canvas[:, 8:24].float())
+
+
+def test_predict_and_val_mask_rules_binarize_a_blended_edge_differently():
+    letterbox = Letterbox.fit(48, 48, 32)  # upsampled 1.5x: edges blend
+    canvas = torch.zeros(1, 32, 32, dtype=torch.uint8)
+    canvas[0, 4:20, 4:20] = 1
+    values = letterbox.restore_masks(canvas)
+    assert ((values > 0) & (values < 1)).any()
+    predict, val = PREDICT_MASKS.binarize(values), VAL_MASKS.binarize(values)
+    assert torch.equal(predict, values > 0.5) and torch.equal(val, values >= 1.0)
+    assert int(val.sum()) < int(predict.sum())
+
+
+@pytest.mark.parametrize("end2end", [False, True])
+def test_segment_postprocess_returns_masks_on_the_original_image(end2end):
+    protos = _one_hot_protos(16, 16)  # canvas 64 x 64
+    # anchor 0: class 0, left-half mask; anchor 1: class 1, right-half mask; anchor 2: below conf.
+    boxes_scores = [[0, 0, 64, 64, 0.9, 0.0], [32, 0, 64, 64, 0.0, 0.8], [0, 0, 8, 8, 0.1, 0.1]]
+    coefficients = torch.zeros(3, NUM_MASKS)
+    coefficients[0, 0], coefficients[1, 0] = 1.0, -1.0
+    letterbox = Letterbox.fit(32, 64, 64)  # resized (32, 64), pad (16, 0)
+    out = postprocess(
+        _seg_output(boxes_scores, coefficients, protos), conf_thres=0.25, iou_thres=0.5,
+        letterbox=letterbox, original_size=(64, 32), end2end=end2end,
+    )
+    assert out["num_detections"] == 2 and out["classes"].tolist() == [0, 1]
+    masks = out["masks"]
+    assert masks.shape == (2, 32, 64) and masks.dtype == torch.bool
+    assert masks[0, :, :32].all() and not masks[0, :, 32:].any()
+    assert masks[1, :, 32:].all() and not masks[1, :, :32].any()
+
+
+def test_predict_drops_detections_whose_mask_is_empty_and_val_keeps_them():
+    protos = _one_hot_protos(16, 16)
+    boxes_scores = [[0, 0, 64, 64, 0.9], [0, 0, 64, 63, 0.8]]  # IoU 0.984
+    coefficients = torch.zeros(2, NUM_MASKS)
+    coefficients[0, 0] = 1.0  # second detection: all-zero logits, no positive pixel
+    output = _seg_output(boxes_scores, coefficients, protos)
+    letterbox = Letterbox.fit(64, 64, 64)
+    kwargs = dict(conf_thres=0.25, iou_thres=0.99, letterbox=letterbox, original_size=(64, 64), multi_label=True)
+    assert postprocess(output, masks=PREDICT_MASKS, **kwargs)["num_detections"] == 1
+    kept = postprocess(output, masks=VAL_MASKS, **kwargs)
+    assert kept["num_detections"] == 2 and not kept["masks"][1].any()
+
+
+def test_segment_postprocess_without_detections_returns_empty_masks():
+    out = postprocess(
+        _seg_output([[0, 0, 8, 8, 0.1]], torch.zeros(1, NUM_MASKS), _one_hot_protos()),
+        conf_thres=0.25, letterbox=Letterbox.fit(30, 40, 32), original_size=(40, 30),
+    )
+    assert out["num_detections"] == 0 and out["masks"].shape == (0, 30, 40)
+
+
+def test_segment_predict_returns_boolean_masks_aligned_with_boxes():
+    torch.manual_seed(0)
+    model = _random_model(task="segment")
+    image = Image.fromarray((np.random.default_rng(0).random((150, 200, 3)) * 255).astype(np.uint8))
+    result = model.predict(image, conf=0.0, max_det=20)
+    assert len(result.boxes) > 0
+    assert result.masks is not None
+    assert result.masks.data.shape == (len(result.boxes), 150, 200)
+    assert result.masks.data.dtype == torch.bool
+    assert all(m.any() for m in result.masks.data)  # predict keeps only detections with a mask
+
+
+def test_detection_predict_has_no_masks():
+    model = _random_model()
+    image = Image.fromarray(np.zeros((64, 64, 3), dtype=np.uint8))
+    assert model.predict(image, conf=0.0, max_det=5).masks is None

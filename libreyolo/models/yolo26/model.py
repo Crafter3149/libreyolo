@@ -31,7 +31,7 @@ import torch
 import torch.nn as nn
 from PIL import Image
 
-from ...postprocess.yolo26 import PREDICT_IOU, VAL_IOU, postprocess
+from ...postprocess.yolo26 import PREDICT_IOU, PREDICT_MASKS, VAL_IOU, MaskRule, postprocess
 from ...preprocess.yolo26 import Letterbox, preprocess_image, preprocess_numpy
 from ...tasks import task_to_suffix
 from ...training.callbacks import TrainCallbacks
@@ -295,15 +295,19 @@ class LibreYOLO26(BaseModel):
         *,
         ratio: Letterbox,
         multi_label: bool = False,
+        masks: MaskRule = PREDICT_MASKS,
         **kwargs,
     ) -> Dict:
-        """Detections in original-image pixels.
+        """Detections in original-image pixels, with ``(N, H, W)`` bool masks
+        on the original image for segmentation.
 
         ``ratio`` is the :class:`Letterbox` the input was drawn with: the
         predict paths hand back the one :meth:`_preprocess` returned, the
         validator the one of the image's batch. ``multi_label`` lets an
         anchor enter NMS once per class above ``conf_thres``, as the official
         validator does; the official predictor keeps one class per anchor.
+        ``masks`` is the official predictor's mask rule unless the validator
+        passes its own (:mod:`libreyolo.postprocess.yolo26`).
         """
         if not isinstance(ratio, Letterbox):
             raise TypeError(f"ratio must be the Letterbox the input was drawn with, got {type(ratio).__name__}")
@@ -316,6 +320,7 @@ class LibreYOLO26(BaseModel):
             max_det=max_det,
             end2end=self.end2end,
             multi_label=multi_label,
+            masks=masks,
         )
 
     # =====================================================================
