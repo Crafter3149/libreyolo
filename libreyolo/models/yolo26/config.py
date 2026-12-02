@@ -1,4 +1,4 @@
-"""Training defaults of LibreYOLO26: the official YOLO26 detection training defaults."""
+"""Training defaults of LibreYOLO26: the official YOLO26 training defaults."""
 
 from __future__ import annotations
 
@@ -20,6 +20,8 @@ class YOLO26Config(TrainConfig):
     box-distance L1 terms (YOLO26 has no distribution, so ``dfl`` weighs L1).
     Augmentation uses LibreYOLO's YOLO9 pipeline at the official strengths
     where it has the knob; ``no_aug_epochs`` is the official ``close_mosaic``.
+    Segmentation trains with the same defaults; its masks follow the official
+    ``overlap_mask=True`` and ``mask_ratio=4``, which are fixed.
     """
 
     size: str = "n"

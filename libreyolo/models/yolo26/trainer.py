@@ -4,7 +4,9 @@ LibreYOLO's :class:`~libreyolo.training.trainer.BaseTrainer` provides the
 data pipeline, validation, checkpoints, resume and callbacks. This subclass
 supplies what YOLO26 training does differently:
 
-- the loss (:class:`~.loss.YOLO26Loss`) with the epoch's branch weights;
+- the loss of the task (:data:`~.loss.LOSSES`) with the epoch's branch
+  weights; segmentation also reads the batch's instance masks;
+- validation with the task's official batches (:data:`~.validator.VALIDATORS`);
 - the optimizer: the ``auto`` rule, the parameter groups and MuSGD
   (:mod:`.optim`), weight decay scaled to the nominal batch ``nbs``;
 - the step (:class:`StepSchedule`): gradients add up over ``nbs / batch``
@@ -28,16 +30,15 @@ from typing import Any
 
 import numpy as np
 import torch
-from torch import nn
 from tqdm import tqdm
 
 from ...data.augment.yolo9 import YOLO9MosaicMixupDataset, YOLO9TrainTransform
 from ...training.distributed import is_distributed, is_main_process
 from ...training.trainer import BaseTrainer
 from .config import YOLO26Config
-from .loss import LossGains, YOLO26Loss, progressive_weights
+from .loss import LOSSES, LossGains, progressive_weights
 from .optim import build_optimizer, choose_optimizer, nominal_iterations
-from .validator import YOLO26Validator
+from .validator import VALIDATORS
 
 logger = logging.getLogger(__name__)
 
@@ -100,9 +101,10 @@ class StepSchedule:
 
 
 class YOLO26Trainer(BaseTrainer):
-    """YOLO26 detection trainer."""
+    """YOLO26 detection and segmentation trainer."""
 
-    detection_validator_class = YOLO26Validator
+    detection_validator_class = VALIDATORS["detect"]
+    segmentation_validator_class = VALIDATORS["segment"]
     validation_iou_thres = 0.7  # the official validator's NMS IoU
 
     @classmethod
@@ -116,7 +118,8 @@ class YOLO26Trainer(BaseTrainer):
         return f"YOLO26-{self.config.size}"
 
     def on_setup(self):
-        self.criterion = YOLO26Loss(LossGains(box=self.config.box, cls=self.config.cls, l1=self.config.dfl))
+        loss = LOSSES[getattr(self.wrapper_model, "task", "detect")]
+        self.criterion = loss(LossGains(box=self.config.box, cls=self.config.cls, l1=self.config.dfl))
         self.branch_weights = progressive_weights(self.start_epoch, self.config.epochs)
 
     def create_transforms(self):
@@ -142,13 +145,7 @@ class YOLO26Trainer(BaseTrainer):
             # Recorded so a resumed run rebuilds the same optimizer.
             config.optimizer, config.lr0, config.warmup_bias_lr = choice.name, choice.lr, 0.0
         weight_decay = config.weight_decay * config.batch * self._accum_steps / config.nbs
-        head = self.model.head
-        optimizer = build_optimizer(
-            self.model,
-            choice,
-            weight_decay,
-            class_head=nn.ModuleList([head.one_to_many_cls, head.one_to_one_cls]),
-        )
+        optimizer = build_optimizer(self.model, choice, weight_decay)
         if is_main_process():
             sizes = ", ".join(f"{g['kind']}: {len(g['params'])}" for g in optimizer.param_groups if g["params"])
             logger.info(
@@ -175,11 +172,14 @@ class YOLO26Trainer(BaseTrainer):
             group["lr"] = group["initial_lr"] * factor
 
     def get_loss_components(self, outputs: dict) -> dict[str, float]:
-        stacked = torch.stack([outputs[name].reshape(()).float() for name in ("box", "cls", "l1")]).cpu()
-        return {name: float(value) for name, value in zip(("box", "cls", "l1"), stacked)}
+        names = self.criterion.TERMS
+        stacked = torch.stack([outputs[name].reshape(()).float() for name in names]).cpu()
+        return {name: float(value) for name, value in zip(names, stacked)}
 
     def on_forward(self, imgs: torch.Tensor, targets: torch.Tensor, polygons=None) -> dict:
-        return self.criterion(self.model(imgs), targets, self.branch_weights)
+        # For segmentation the YOLO9 pipeline puts the targets' instance masks
+        # in this slot: (B, N, H / 4, W / 4), row i the mask of target row i.
+        return self.criterion(self.model(imgs), targets, self.branch_weights, polygons)
 
     def _optimizer_step(self) -> None:
         if self.scaler is not None:
@@ -223,6 +223,7 @@ class YOLO26Trainer(BaseTrainer):
         total_loss, num_batches, component_sums = 0.0, 0, {}
         for i, batch in enumerate(loader):
             imgs, targets = batch[0], batch[1]
+            masks = batch[4] if len(batch) == 5 else None
             ni = i + batches * epoch
             self.current_iter = ni
             if schedule.in_warmup(ni):
@@ -235,9 +236,11 @@ class YOLO26Trainer(BaseTrainer):
             with self._prof_phase("to_device"):
                 imgs = imgs.to(self.device, non_blocking=True)
                 targets = targets.to(self.device, non_blocking=True)
+                if masks is not None:
+                    masks = masks.to(self.device, non_blocking=True)
             precision = self._autocast_context() if self.scaler is not None else contextlib.nullcontext()
             with self._prof_phase("forward"), precision:
-                outputs = self._forward_train(imgs, targets)
+                outputs = self._forward_train(imgs, targets, masks)
                 loss = outputs["total_loss"] * loss_scale
             with self._prof_phase("backward"):
                 if self.scaler is not None:

@@ -14,7 +14,7 @@ import pytest
 import torch
 from PIL import Image
 
-from libreyolo import LibreYOLO26
+from libreyolo import LibreYOLO, LibreYOLO26
 from libreyolo.models.yolo26.config import YOLO26Config
 from libreyolo.models.yolo26.loss import (
     ONE_TO_MANY,
@@ -302,8 +302,7 @@ def test_auto_picks_adamw_for_short_runs_and_musgd_for_long_runs():
 def test_musgd_orthogonalizes_convolutions_and_trains_class_towers_three_times_faster():
     model = LibreYOLO26Model("n", nb_classes=3)
     head = model.head
-    towers = torch.nn.ModuleList([head.one_to_many_cls, head.one_to_one_cls])
-    optimizer = build_optimizer(model, choose_optimizer("musgd", 0.01, 0.9, 3, 1), 5e-4, class_head=towers)
+    optimizer = build_optimizer(model, choose_optimizer("musgd", 0.01, 0.9, 3, 1), 5e-4)
     assert isinstance(optimizer, MuSGD)
     group_of = {id(p): g for g in optimizer.param_groups for p in g["params"]}
     stem = group_of[id(model.backbone.stem.conv.weight)]
@@ -316,6 +315,16 @@ def test_musgd_orthogonalizes_convolutions_and_trains_class_towers_three_times_f
     assert norm["kind"] == "norm" and norm["weight_decay"] == 0 and not norm["use_muon"]
     assert all(g["initial_lr"] == g["lr"] for g in optimizer.param_groups)
     assert len(group_of) == len(list(model.parameters()))
+
+
+def test_musgd_also_trains_the_semantic_tower_three_times_faster():
+    model = LibreYOLO26Model("n", nb_classes=3, task="segment")
+    optimizer = build_optimizer(model, choose_optimizer("musgd", 0.01, 0.9, 3, 1), 5e-4)
+    lr_of = {id(p): g["lr"] for g in optimizer.param_groups for p in g["params"]}
+    semantic, prototypes = model.head.proto.semseg, model.head.proto.cv3
+    assert all(lr_of[id(p)] == pytest.approx(0.03) for p in semantic.parameters())
+    assert all(lr_of[id(p)] == pytest.approx(0.01) for p in prototypes.parameters())
+    assert all(lr_of[id(p)] == pytest.approx(0.01) for p in model.head.one_to_one_mask.parameters())
 
 
 def test_adamw_decays_only_weights():
@@ -414,6 +423,44 @@ def test_train_writes_a_checkpoint_that_reloads_predicts_and_resumes(tmp_path):
     resumed = trained.train(resume=True, epochs=2, workers=0, device="cpu")
     assert len(resumed["epoch_losses"]) == 1
     assert torch.load(last, map_location="cpu", weights_only=False)["epoch"] == 1
+
+
+def _tiny_segment_dataset(root) -> str:
+    rng = np.random.default_rng(0)
+    for split in ("train", "val"):
+        (root / "images" / split).mkdir(parents=True)
+        (root / "labels" / split).mkdir(parents=True)
+        for i in range(4):
+            pixels = rng.integers(0, 255, (96, 128, 3), dtype=np.uint8)
+            Image.fromarray(pixels).save(root / "images" / split / f"{i}.jpg")
+            (root / "labels" / split / f"{i}.txt").write_text(
+                f"{i % 2} 0.3 0.3 0.7 0.3 0.7 0.7 0.3 0.7\n1 0.1 0.1 0.25 0.1 0.25 0.3\n"
+            )
+    data = root / "data.yaml"
+    data.write_text(f"path: {root.as_posix()}\ntrain: images/train\nval: images/val\nnames:\n  0: a\n  1: b\n")
+    return str(data)
+
+
+def test_train_segments_and_validates_with_the_official_batches(tmp_path, monkeypatch):
+    from libreyolo.models.yolo26.validator import YOLO26SegValidator
+
+    runs = []
+    setup = YOLO26SegValidator._setup_dataloader
+    monkeypatch.setattr(YOLO26SegValidator, "_setup_dataloader", lambda self: runs.append(self) or setup(self))
+    torch.manual_seed(0)
+    run = {"project": str(tmp_path / "runs"), "name": "seg", "workers": 0, "device": "cpu"}
+    results = LibreYOLO26(size="n", task="segment", device="cpu").train(
+        data=_tiny_segment_dataset(tmp_path / "data"), epochs=1, batch=2, imgsz=64, exist_ok=True, **run
+    )
+    assert np.isfinite(results["epoch_losses"][0])
+    assert set(YOLO26SegLoss.TERMS) <= set(results["epoch_loss_items"][0])
+    assert runs, "training validated with YOLO26SegValidator"
+    last = tmp_path / "runs" / "seg" / "weights" / "last.pt"
+    checkpoint = torch.load(last, map_location="cpu", weights_only=False)
+    trained = LibreYOLO(str(last), device="cpu")
+    assert trained.task == "segment" and checkpoint["task"] == "segment"
+    trained.model.load_state_dict(checkpoint["model"], strict=True)
+    trained.predict(Image.new("RGB", (128, 96)), conf=0.0)
 
 
 @pytest.mark.parametrize(("clip", "expected"), [(0.0, -1.0), (0.5, -0.5)])

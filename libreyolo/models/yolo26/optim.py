@@ -29,8 +29,13 @@ _NORM_TYPES = tuple(value for name, value in vars(nn).items() if "Norm" in name 
 # Newton-Schulz quintic coefficients (Muon).
 _NS_COEFFICIENTS = (3.4445, -4.7750, 2.0315)
 # MuSGD's share of the step from each component, and the learning-rate factor
-# of the class towers when MuSGD fine-tunes.
+# of BOOSTED_MODULES when MuSGD fine-tunes.
 MUON_SHARE, SGD_SHARE, CLASS_HEAD_LR_FACTOR = 0.2, 1.0, 3.0
+# The modules MuSGD trains at CLASS_HEAD_LR_FACTOR times the learning rate, as
+# the official rule names them: the class towers (cv3, one2one_cv3) and the
+# segmentation head's semantic tower (proto.semseg). A model without one has
+# nothing to boost there.
+BOOSTED_MODULES = ("head.one_to_many_cls", "head.one_to_one_cls", "head.proto.semseg")
 # ``auto`` picks MuSGD for runs longer than this many nominal steps.
 AUTO_MUSGD_ITERATIONS = 10_000
 
@@ -227,12 +232,11 @@ def build_optimizer(
     model: nn.Module,
     choice: OptimizerChoice,
     weight_decay: float,
-    class_head: nn.Module | None = None,
 ) -> torch.optim.Optimizer:
     """The optimizer over ``model``'s parameters, grouped by kind.
 
     Weight decay applies to ``weight`` and ``muon`` groups. With MuSGD each
-    kind is split once more: parameters of ``class_head`` train at
+    kind is split once more: parameters of :data:`BOOSTED_MODULES` train at
     :data:`CLASS_HEAD_LR_FACTOR` times the learning rate. Every group records
     its ``kind`` and its ``initial_lr``.
     """
@@ -259,8 +263,10 @@ def build_optimizer(
             group["use_muon"] = True
         groups.append(group)
 
-    if use_muon and class_head is not None:
-        boosted = {id(p) for p in class_head.parameters()}
+    if use_muon:
+        boosted = {
+            id(p) for name, module in model.named_modules() if name in BOOSTED_MODULES for p in module.parameters()
+        }
         split = []
         for group in groups:
             params = group.pop("params")
@@ -280,6 +286,7 @@ def build_optimizer(
 
 __all__ = [
     "AUTO_MUSGD_ITERATIONS",
+    "BOOSTED_MODULES",
     "GROUP_KINDS",
     "OPTIMIZERS",
     "MuSGD",

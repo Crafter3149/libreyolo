@@ -354,10 +354,11 @@ class LibreYOLO26(BaseModel):
         loggers=None,
         **kwargs,
     ) -> dict:
-        """Train YOLO26 detection on a dataset.
+        """Train YOLO26 detection or segmentation (the model's task) on a dataset.
 
-        Trains both head branches with the official YOLO26 loss, label
-        assignment and progressive branch weighting, and its optimizer
+        Trains both head branches with the official YOLO26 loss of the task
+        (segmentation: mask-aware assignment, instance mask and semantic
+        terms), label assignment and progressive branch weighting, and its optimizer
         (``optimizer="auto"``: MuSGD for runs over 10000 nominal steps, else
         AdamW), warmup, per-epoch learning-rate decay, gradient accumulation
         to ``nbs=64``, gradient clipping and EMA. Further options are the

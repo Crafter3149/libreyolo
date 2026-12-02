@@ -36,6 +36,10 @@ the same inputs and exits non-zero when a target is missed.
    one-to-one branch reads the prototypes attached). ``--mask-iou-dtype
    float`` computes the assignment's mask intersections in FP32 instead of
    the official FP16 on CUDA, which isolates what that FP16 path changes.
+   ``loss-reference --all-grads`` stores every parameter's gradient;
+   ``loss-compare --official-layout`` hands each output convolution its
+   gradient in the memory layout the official loss gives it, which isolates
+   what that layout changes in the gradients.
 
 2. Optimizer steps (``step-reference`` / ``step-compare``). The official
    trainer's own loop and LibreYOLO's ``YOLO26Trainer.train()`` each run
@@ -50,7 +54,9 @@ the same inputs and exits non-zero when a target is missed.
    weights and buffers after the last step (max abs difference within
    ``--tol``). ``--amp`` runs both sides with mixed precision instead.
    ``--break bias-warmup`` (bias warmup starting at 0.1) and
-   ``--break accumulate`` (nbs 32) must fail.
+   ``--break accumulate`` (nbs 32) must fail. A ``-seg`` checkpoint trains
+   segmentation on coco128-seg (the ``coco128-seg`` folder under
+   ``--coco128``), its masks made as in 1.
 
        python weights/parity_yolo26_train.py step-reference --official yolo26n.pt --out step-n.pt
        python weights/parity_yolo26_train.py step-compare --bundle step-n.pt --weights LibreYOLO26n.pt
@@ -280,7 +286,7 @@ def libreyolo_targets(data: dict) -> torch.Tensor:
 # =============================================================================
 
 
-def loss_reference(official: str, out: str, coco: Path, epochs: int, device: str) -> None:
+def loss_reference(official: str, out: str, coco: Path, epochs: int, device: str, all_grads: bool = False) -> None:
     import ultralytics
     from ultralytics import YOLO
     from ultralytics.cfg import get_cfg
@@ -300,6 +306,8 @@ def loss_reference(official: str, out: str, coco: Path, epochs: int, device: str
     batch = _official_batch(data, device)
     loss_fn = official_loss.SegmentLoss26 if task == "segment" else official_loss.v8DetectionLoss
     grad_params = _GRAD_PARAMS + (_SEG_GRAD_PARAMS if task == "segment" else ())
+    if all_grads:
+        grad_params = tuple(named)
 
     points = []
     for epoch in (0, epochs // 2, epochs - 1):
@@ -422,6 +430,30 @@ def _broken(mode: str | None):
     return gains, epoch_shift
 
 
+def _official_output_layout() -> None:
+    """Hand each output convolution its gradient in channels-last memory, the
+    layout the official loss gives it: it reads boxes, scores and mask
+    coefficients as per-output (B, C, A) tensors and permutes them to
+    (B, A, C), so their gradients run along the channels. A diagnostic: the
+    values are unchanged."""
+    from libreyolo.models.yolo26.nn import YOLO26Head
+
+    def channels_last(grad):
+        return grad.contiguous(memory_format=torch.channels_last)
+
+    def branch(features, towers):
+        levels = []
+        for i, f in enumerate(features):
+            maps = [tower[i](f) for tower in towers]
+            for m in maps:
+                if m.requires_grad:
+                    m.register_hook(channels_last)
+            levels.append(torch.cat(maps, dim=1))
+        return levels
+
+    YOLO26Head.branch = staticmethod(branch)
+
+
 def _check_masks(truth, data: dict, device: str) -> dict:
     """Pixels where LibreYOLO's per-instance masks and one-hot semantic target
     differ from the official ones (index map ``== i + 1``; scatter of the
@@ -439,7 +471,13 @@ def _check_masks(truth, data: dict, device: str) -> dict:
 
 
 def loss_compare(
-    bundle_path: str, weights: str, device: str, broken: str | None, json_out: str | None, iou_dtype: str = "official"
+    bundle_path: str,
+    weights: str,
+    device: str,
+    broken: str | None,
+    json_out: str | None,
+    iou_dtype: str = "official",
+    official_layout: bool = False,
 ) -> int:
     from _conversion_utils import add_repo_root_to_path
 
@@ -456,6 +494,8 @@ def loss_compare(
     gains, epoch_shift = _broken(broken)
     if iou_dtype == "float":
         loss_module.mask_iou_dtype = lambda device: torch.float
+    if official_layout:
+        _official_output_layout()
     wrapper = LibreYOLO(weights, device=device)
     net = wrapper.model.to(device).train()
     for p in net.parameters():
@@ -528,7 +568,12 @@ def loss_compare(
     print("| epoch | parameter | grad rel |")
     print("|---|---|---|")
     for row in rows:
-        for name, value in row["grads_rel"].items():
+        listed = sorted(row["grads_rel"].items(), key=lambda item: -item[1])
+        if len(listed) > len(_GRAD_PARAMS) + len(_SEG_GRAD_PARAMS):  # all parameters: the worst ten
+            nonzero = sum(value > 0 for _, value in listed)
+            print(f"| {row['epoch']} | {nonzero} of {len(listed)} gradients differ; the largest: | |")
+            listed = listed[:10]
+        for name, value in listed:
             print(f"| {row['epoch']} | {name} | {value:.1e} |")
     print(f"reference: {json.dumps(bundle['versions'])}; torch here {torch.__version__}")
     print("LOSS PARITY OK" if ok else "LOSS PARITY FAILED")
@@ -558,27 +603,38 @@ def _deterministic_training() -> None:
     torch.utils.deterministic.fill_uninitialized_memory = False
 
 
-def _step_batches(coco128: Path) -> list[dict]:
-    """Four batches of 16 letterboxed coco128 images: uint8 images, pixel boxes, classes."""
-    root = coco128 / "coco128"
+# The step batches' dataset folder (under --coco128) and parity YAML, per task.
+_STEP_DATA = {"detect": ("coco128", "coco128-parity.yaml"), "segment": ("coco128-seg", "coco128-seg-parity.yaml")}
+
+
+def _step_batches(coco128: Path, task: str) -> list[dict]:
+    """Four batches of 16 letterboxed coco128 images: uint8 images, pixel
+    boxes, classes and, for segmentation, the masks of :func:`_official_masks`."""
+    root = coco128 / _STEP_DATA[task][0]
     stems = sorted(p.stem for p in (root / "images" / "train2017").glob("*.jpg"))[: _STEP_BATCHES * _STEP_BATCH]
+    labelled = _labelled_segments if task == "segment" else _labelled
     batches = []
     for start in range(0, len(stems), _STEP_BATCH):
-        images, boxes, classes = [], [], []
-        for stem in stems[start : start + _STEP_BATCH]:
-            image, b, c = _labelled(root / "images" / "train2017" / f"{stem}.jpg", root / "labels" / "train2017" / f"{stem}.txt")
-            images.append(image)
-            boxes.append(b)
-            classes.append(c)
-        batches.append({"images": torch.stack(images), "boxes": boxes, "classes": classes, "files": stems[start : start + _STEP_BATCH]})
+        files = stems[start : start + _STEP_BATCH]
+        rows = [
+            labelled(root / "images" / "train2017" / f"{stem}.jpg", root / "labels" / "train2017" / f"{stem}.txt")
+            for stem in files
+        ]
+        images = torch.stack([row[0] for row in rows])
+        if task == "segment":
+            batch = _with_masks(images, rows)
+        else:
+            batch = {"images": images, "boxes": [row[1] for row in rows], "classes": [row[2] for row in rows]}
+        batches.append({**batch, "files": files})
     return batches
 
 
-def _data_yaml(coco128: Path, project: str) -> str:
+def _data_yaml(coco128: Path, project: str, task: str) -> str:
+    folder, name = _STEP_DATA[task]
     names = "\n".join(f"  {i}: class{i}" for i in range(80))
-    path = Path(project) / "coco128-parity.yaml"
+    path = Path(project) / name
     path.parent.mkdir(parents=True, exist_ok=True)
-    root = (coco128 / "coco128").as_posix()
+    root = (coco128 / folder).as_posix()
     path.write_text(f"path: {root}\ntrain: images/train2017\nval: images/train2017\nnc: 80\nnames:\n{names}\n")
     return str(path)
 
@@ -643,22 +699,25 @@ def step_reference(
     from types import SimpleNamespace
 
     import ultralytics
+    from ultralytics import YOLO
     from ultralytics.models.yolo.detect import DetectionTrainer
+    from ultralytics.models.yolo.segment import SegmentationTrainer
     from ultralytics.utils.torch_utils import unwrap_model
 
     _deterministic_training()
-    batches = _step_batches(coco128)
+    task = YOLO(official).task
+    batches = _step_batches(coco128, task)
 
     def make(batch: dict) -> dict:
-        data = _official_batch({"images": batch["images"], "boxes": batch["boxes"], "classes": batch["classes"]}, "cpu")
+        data = _official_batch({k: v for k, v in batch.items() if k != "files"}, "cpu")
         data.update(im_file=batch["files"], ori_shape=[(640, 640)] * _STEP_BATCH, resized_shape=[(640, 640)] * _STEP_BATCH)
         data["img"] = batch["images"].clone()  # uint8; the trainer divides by 255 on the device
         return data
 
-    trainer = DetectionTrainer(
+    trainer = (SegmentationTrainer if task == "segment" else DetectionTrainer)(
         overrides={
             "model": official,
-            "data": _data_yaml(coco128, project),
+            "data": _data_yaml(coco128, project, task),
             "epochs": epochs,
             "batch": _STEP_BATCH,
             "imgsz": _IMGSZ,
@@ -667,7 +726,7 @@ def step_reference(
             "plots": False,
             "workers": 0,
             "project": project,
-            "name": f"step-official-{run_length}{'-amp' if amp else ''}",
+            "name": f"step-official-{task}-{run_length}{'-amp' if amp else ''}",
             "exist_ok": True,
             "device": "cpu" if device == "cpu" else "0",
             "verbose": False,
@@ -694,6 +753,7 @@ def step_reference(
     torch.save(
         {
             "official": Path(official).name,
+            "task": task,
             "run_length": run_length,
             "amp": amp,
             "epochs": epochs,
@@ -723,6 +783,7 @@ def step_compare(
 
     _deterministic_training()
     bundle = torch.load(bundle_path, map_location="cpu", weights_only=True)
+    task = bundle.get("task", "detect")
     wrapper = LibreYOLO(weights, device=device)
     overrides = {"nbs": 32} if broken == "accumulate" else {}
     trainer = YOLO26Trainer(
@@ -730,7 +791,7 @@ def step_compare(
         wrapper_model=wrapper,
         size=wrapper.size,
         num_classes=wrapper.nb_classes,
-        data=str(Path(project) / "coco128-parity.yaml"),
+        data=str(Path(project) / _STEP_DATA[task][1]),
         epochs=bundle["epochs"],
         batch=_STEP_BATCH,
         imgsz=_IMGSZ,
@@ -740,14 +801,16 @@ def step_compare(
         workers=0,
         device=device,
         project=project,
-        name=f"step-libreyolo-{bundle['run_length']}{'-amp' if bundle.get('amp') else ''}",
+        name=f"step-libreyolo-{task}-{bundle['run_length']}{'-amp' if bundle.get('amp') else ''}",
         exist_ok=True,
         **overrides,
     )
     def make(batch: dict):
         data = {"boxes": batch["boxes"], "classes": batch["classes"]}
         # Divided on the device, as the official trainer does (a reciprocal multiply on CUDA).
-        return batch["images"].to(device).float() / 255, libreyolo_targets(data), [(640, 640)] * _STEP_BATCH, list(range(_STEP_BATCH))
+        images = batch["images"].to(device).float() / 255
+        made = (images, libreyolo_targets(data), [(640, 640)] * _STEP_BATCH, list(range(_STEP_BATCH)))
+        return (*made, libreyolo_masks(batch)) if "planes" in batch else made
 
     def setup_data():
         trainer.num_classes = wrapper.nb_classes
@@ -796,7 +859,7 @@ def step_compare(
     worst = max(diffs, key=diffs.get)
     ok &= diffs[worst] <= tol
 
-    print(f"bundle {bundle['official']} {bundle['optimizer']} ({bundle['run_length']} run), args {bundle['args']}; break={broken}")
+    print(f"bundle {bundle['official']} ({task}) {bundle['optimizer']} ({bundle['run_length']} run), args {bundle['args']}; break={broken}")
     print(f"optimizer steps: ours {len(steps)}, official {len(bundle['steps'])}; batches ours {len(losses)}, official {len(bundle['losses'])}")
     print("| step | groups equal (kind, size, lr, momentum) | lr of non-empty groups |")
     print("|---|---|---|")
@@ -839,12 +902,15 @@ def main() -> int:
     ref.add_argument("--coco", type=Path, default=Path("D:/claude-scratch/libreyolo26/coco"))
     ref.add_argument("--epochs", type=int, default=100)
     ref.add_argument("--device", default=default_device)
+    ref.add_argument("--all-grads", action="store_true", help="store every parameter's gradient (large for big sizes)")
 
     cmp_ = steps.add_parser("loss-compare", help="LibreYOLO26 loss against a loss bundle")
     cmp_.add_argument("--bundle", required=True)
     cmp_.add_argument("--weights", required=True, help="converted LibreYOLO26 checkpoint")
     cmp_.add_argument("--device", default=default_device)
     cmp_.add_argument("--break", dest="broken", choices=("stal", "topk", "gain", "schedule", *_SEG_BREAKS))
+    cmp_.add_argument("--official-layout", action="store_true",
+                      help="diagnostic: output convolutions get their gradient channels-last, as from the official loss")
     cmp_.add_argument("--mask-iou-dtype", choices=("official", "float"), default="official",
                       help="assignment mask intersections: official (FP16 on CUDA) or FP32")
     cmp_.add_argument("--json", dest="json_out")
@@ -870,10 +936,12 @@ def main() -> int:
 
     args = parser.parse_args()
     if args.step == "loss-reference":
-        loss_reference(args.official, args.out, args.coco, args.epochs, args.device)
+        loss_reference(args.official, args.out, args.coco, args.epochs, args.device, args.all_grads)
         return 0
     if args.step == "loss-compare":
-        return loss_compare(args.bundle, args.weights, args.device, args.broken, args.json_out, args.mask_iou_dtype)
+        return loss_compare(
+            args.bundle, args.weights, args.device, args.broken, args.json_out, args.mask_iou_dtype, args.official_layout
+        )
     if args.step == "step-reference":
         step_reference(
             args.official, args.out, args.coco128, args.run_length, args.epochs, args.project, args.device, args.amp
