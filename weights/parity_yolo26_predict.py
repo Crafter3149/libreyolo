@@ -11,7 +11,9 @@ The network, on fixed canvases:
    memory layout it picks there) and its single-factor variants (unfused,
    contiguous layout) on the predict canvases of a ``reference-predict``
    bundle and on the validator's rect canvases, on CPU and CUDA, and stores
-   their raw outputs with the BatchNorm count, layout and CPU thread count.
+   their raw outputs (boxes and class logits; for a segmentation model also
+   the mask coefficients and the prototypes) with the BatchNorm count,
+   layout and CPU thread count.
    ``compare-raw`` runs LibreYOLO26 fused and unfused on the same tensors:
    fused must equal the official network bit for bit, unfused the official
    unfused contiguous one, and each negative row (one factor changed) must
@@ -411,10 +413,20 @@ def _raw_inputs(bundle_path: str) -> list:
     return inputs
 
 
-def _flat_raw(levels) -> tuple:
-    """LibreYOLO per-level ``(B, 4 + nc, H, W)`` maps as official ``(B, 4, A)`` boxes and ``(B, nc, A)`` logits."""
-    flat = torch.cat([level.flatten(2) for level in levels], dim=2)
-    return flat[:, :4], flat[:, 4:]
+# Raw outputs compared, official names. Segmentation adds the per-anchor mask
+# coefficients and the prototypes.
+_RAW_KEYS = ("boxes", "scores", "mask_coefficient", "proto")
+
+
+def _flat_raw(out: dict, nc: int) -> dict:
+    """LibreYOLO raw outputs under the official names: ``(B, 4, A)`` boxes,
+    ``(B, nc, A)`` logits and, for segmentation, ``(B, 32, A)`` mask
+    coefficients and the ``(B, 32, H / 4, W / 4)`` prototypes."""
+    flat = torch.cat([level.flatten(2) for level in out["raw_outputs"]], dim=2)
+    raw = {"boxes": flat[:, :4], "scores": flat[:, 4 : 4 + nc]}
+    if "protos" in out:
+        raw.update(mask_coefficient=flat[:, 4 + nc :], proto=out["protos"])
+    return raw
 
 
 def reference_raw(official: str, bundle_path: str, devices: list[str], out: str) -> None:
@@ -451,7 +463,7 @@ def reference_raw(official: str, bundle_path: str, devices: list[str], out: str)
                         _, preds = net(x)
                     # A fused head keeps only the branch it runs; an unfused one keeps both.
                     raw = preds if "boxes" in preds else preds["one2one" if end2end else "one2many"]
-                    outputs.append({"boxes": raw["boxes"].cpu(), "scores": raw["scores"].cpu()})
+                    outputs.append({k: raw[k].cpu() for k in _RAW_KEYS if k in raw})
                 # On CPU the official loader sets torch's thread count (select_device),
                 # and CPU convolutions round differently per thread count.
                 runs[(device, branch, variant)] = {
@@ -485,15 +497,18 @@ def _raw_rows(device: str, run: dict, default_threads: int) -> list:
 
 
 def _libre_raw(model, inputs: list, wanted: list, device: str, fuse: bool, threads: int) -> list:
-    """LibreYOLO26 flat raw outputs for the inputs whose ``wanted`` entry is not None."""
+    """LibreYOLO26 raw outputs (:func:`_flat_raw`) for the inputs whose ``wanted`` entry is not None."""
     model.fuse = fuse
     previous = torch.get_num_threads()
     torch.set_num_threads(threads)
     outs = []
     with torch.no_grad():
         for item, theirs in zip(inputs, wanted):
-            raw = None if theirs is None else model._forward(item["x"].to(device).float() / 255)["raw_outputs"]
-            outs.append(None if raw is None else tuple(t.cpu() for t in _flat_raw(raw)))
+            if theirs is None:
+                outs.append(None)
+                continue
+            raw = _flat_raw(model._forward(item["x"].to(device).float() / 255), model.nb_classes)
+            outs.append({k: v.cpu() for k, v in raw.items()})
     torch.set_num_threads(previous)
     return outs
 
@@ -510,8 +525,11 @@ def compare_raw(ref_path: str, weights: str) -> int:
     default_threads = torch.get_num_threads()
     ok = True
     print(f"reference {ref['official']} (torch {ref['torch']}), here torch {torch.__version__}, default threads {default_threads}")
-    print("| device | branch | LibreYOLO26 | threads | official run | inputs | max abs boxes | max abs logits | expected | result |")
-    print("|---|---|---|---|---|---|---|---|---|---|")
+    print(
+        "| device | branch | LibreYOLO26 | threads | official run | inputs | max abs boxes | max abs logits "
+        "| max abs mask coefficients | max abs prototypes | expected | result |"
+    )
+    print("|---|---|---|---|---|---|---|---|---|---|---|---|")
     for device in devices:
         model = LibreYOLO(weights, device=device)
         for branch in _MODES:
@@ -525,13 +543,25 @@ def compare_raw(ref_path: str, weights: str) -> int:
                     )
                 theirs = ref["runs"][(device, branch, variant)]["outputs"]
                 pairs = [(o, t) for o, t in zip(ours[(setting, threads)], theirs) if t is not None]
-                box = max(float((o[0] - t["boxes"]).abs().max()) for o, t in pairs)
-                logit = max(float((o[1] - t["scores"]).abs().max()) for o, t in pairs)
-                passed = (box == 0 and logit == 0) == (expected == "equal")
+                # Every raw output the official network returns, under the same name and shape.
+                diff = {}
+                for key in _RAW_KEYS:
+                    present = [(key in o, key in t) for o, t in pairs]
+                    if not any(a or b for a, b in present):
+                        continue
+                    if not all(a and b for a, b in present):
+                        diff[key] = float("inf")  # one side lacks the output
+                        continue
+                    diff[key] = max(
+                        float((o[key] - t[key]).abs().max()) if o[key].shape == t[key].shape else float("inf")
+                        for o, t in pairs
+                    )
+                passed = all(v == 0 for v in diff.values()) == (expected == "equal")
                 ok &= passed
+                cells = " | ".join(f"{diff[k]:.3g}" if k in diff else "-" for k in _RAW_KEYS)
                 print(
-                    f"| {device} | {branch} | {setting} | {threads} | {variant} | {len(pairs)} | {box:.3g} | "
-                    f"{logit:.3g} | {expected} | {'ok' if passed else 'FAIL'} |"
+                    f"| {device} | {branch} | {setting} | {threads} | {variant} | {len(pairs)} | {cells} | "
+                    f"{expected} | {'ok' if passed else 'FAIL'} |"
                 )
         del model
     print("RAW PARITY OK" if ok else "RAW PARITY: rows marked FAIL")

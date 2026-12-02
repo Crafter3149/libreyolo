@@ -33,23 +33,30 @@ from PIL import Image
 
 from ...postprocess.yolo26 import PREDICT_IOU, VAL_IOU, postprocess
 from ...preprocess.yolo26 import Letterbox, preprocess_image, preprocess_numpy
+from ...tasks import task_to_suffix
 from ...training.callbacks import TrainCallbacks
 from ...training.ddp_spawn import ddp_aware
 from ...utils.image_loader import ImageInput
 from ...validation.preprocessors import YOLO26ValPreprocessor
 from ..base import BaseModel
 from .config import YOLO26Config
-from .nn import STRIDES, YOLO26_SIZES, LibreYOLO26Model, fused_network
+from .nn import HEADS, STRIDES, YOLO26_SIZES, LibreYOLO26Model, fused_network
 from .validator import YOLO26Validator
 
 _STEM_KEY = "backbone.stem.conv.weight"
 _STAGE1_BLOCK_KEY_RE = re.compile(r"backbone\.stage1\.m\.\d+\.cv1\.conv\.weight")
 _CLASS_OUTPUT_KEY = "head.one_to_one_cls.0.2.weight"
+_PROTO_KEY_PREFIX = "head.proto."
 _UNPUBLISHED_REASON = (
     "Convert an official yolo26 checkpoint with weights/convert_yolo26_weights.py "
     "and load the converted file by path."
 )
 _TRAIN_DEFAULTS = YOLO26Config()
+
+
+def _weight_name(size: str, task: str) -> str:
+    suffix = task_to_suffix(task)
+    return f"LibreYOLO26{size}" + (f"-{suffix}" if suffix else "")
 
 
 class LibreYOLO26(BaseModel):
@@ -85,8 +92,8 @@ class LibreYOLO26(BaseModel):
     FILENAME_PREFIX = "LibreYOLO26"
     WEIGHT_EXT = ".pt"
     INPUT_SIZES = {size: 640 for size in YOLO26_SIZES}
-    TASK_INPUT_SIZES = {"detect": INPUT_SIZES}
-    SUPPORTED_TASKS = ("detect",)
+    TASK_INPUT_SIZES = dict.fromkeys(HEADS, INPUT_SIZES)
+    SUPPORTED_TASKS = tuple(HEADS)
     DEFAULT_TASK = "detect"
     TRAIN_CONFIG = YOLO26Config
     RESUME_RESTORES_TRAIN_ARGS = True
@@ -94,7 +101,7 @@ class LibreYOLO26(BaseModel):
     validator_class = YOLO26Validator
     # P5 maps are concatenated with upsampled ones: sides must be multiples of 32.
     IMGSZ_STRIDE = 32
-    UNPUBLISHED_WEIGHTS = {f"LibreYOLO26{size}": _UNPUBLISHED_REASON for size in YOLO26_SIZES}
+    UNPUBLISHED_WEIGHTS = {_weight_name(size, task): _UNPUBLISHED_REASON for size in YOLO26_SIZES for task in HEADS}
 
     # =====================================================================
     # Registry classmethods
@@ -123,6 +130,26 @@ class LibreYOLO26(BaseModel):
     def detect_nb_classes(cls, weights_dict: dict) -> Optional[int]:
         tensor = weights_dict.get(_CLASS_OUTPUT_KEY)
         return None if tensor is None else int(tensor.shape[0])
+
+    @classmethod
+    def detect_checkpoint_task(cls, weights_dict: dict) -> Optional[str]:
+        """``"segment"`` when the tensors hold the prototype module, ``"detect"`` otherwise."""
+        if not cls.can_load(weights_dict):
+            return None
+        segment = any(isinstance(k, str) and k.startswith(_PROTO_KEY_PREFIX) for k in weights_dict)
+        return "segment" if segment else "detect"
+
+    def _validate_loaded_state_dict_for_task(self, state_dict: dict, checkpoint: dict | None = None) -> None:
+        held = self.detect_checkpoint_task(state_dict)
+        if held is not None and held != self.task:
+            raise RuntimeError(
+                f"This YOLO26 checkpoint holds a {held} head, but the model was initialized "
+                f"for task='{self.task}'. Pass task='{held}' or load it with LibreYOLO(path)."
+            )
+
+    @property
+    def _is_segmentation(self) -> bool:
+        return self.task == "segment"
 
     @classmethod
     def convert_upstream_state_dict(cls, state_dict: dict) -> Optional[dict]:
@@ -192,7 +219,7 @@ class LibreYOLO26(BaseModel):
         return super().val(data, batch, imgsz, conf, iou, *args, **kwargs)
 
     def _init_model(self) -> nn.Module:
-        return LibreYOLO26Model(size=self.size, nb_classes=self.nb_classes)
+        return LibreYOLO26Model(size=self.size, nb_classes=self.nb_classes, task=self.task)
 
     # The fused network and the state of self.model it was built from.
     _fused: Optional[Tuple[tuple, LibreYOLO26Model]] = None

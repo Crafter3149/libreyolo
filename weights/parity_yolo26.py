@@ -6,8 +6,9 @@ share a process:
 1. ``reference`` (environment with ``ultralytics``; LibreYOLO not imported)
    runs the official model with its one-to-one (NMS-free) head selected, in
    FP32 eval mode on CPU and on CUDA when present, and writes a tensor-only
-   bundle: the input tensors, the raw one-to-one head outputs, the decoded
-   predictions, the final detections and the parameter count.
+   bundle: the input tensors, the raw one-to-one head outputs (for a
+   segmentation model also the mask coefficients and the prototypes), the
+   decoded predictions, the final detections and the parameter count.
 
        python weights/parity_yolo26.py reference --official yolo26n.pt --out ref-n.pt
 
@@ -102,8 +103,13 @@ def reference(official: str, out: str, image: Path) -> None:
                 "boxes_raw": raw["one2one"]["boxes"].cpu(),
                 "scores_raw": raw["one2one"]["scores"].cpu(),
                 "decoded": decoded.cpu(),
-                "detections": detections.cpu(),
             }
+            if isinstance(detections, tuple):  # segmentation: (detections, prototypes)
+                detections, proto = detections
+                outputs[device][name].update(
+                    masks_raw=raw["one2one"]["mask_coefficient"].cpu(), proto=proto.cpu()
+                )
+            outputs[device][name]["detections"] = detections.cpu()
     bundle = {
         "official": Path(official).name,
         "n_params": sum(p.numel() for p in model.parameters()),
@@ -128,11 +134,11 @@ def _max_abs(a: torch.Tensor, b: torch.Tensor) -> float:
     return float((a.double() - b.double()).abs().max())
 
 
-def _final_detections(reference_rows: torch.Tensor, predictions: torch.Tensor, conf: float) -> dict:
-    """Compare the reference's rows above ``conf`` with LibreYOLO's postprocess output."""
+def _final_detections(reference_rows: torch.Tensor, predictions: torch.Tensor, conf: float, nc: int) -> dict:
+    """Compare the reference's boxes, scores and classes above ``conf`` with LibreYOLO's postprocess output."""
     from libreyolo.postprocess.yolo26 import postprocess
 
-    ours = postprocess(predictions, conf_thres=conf, original_size=None, max_det=_MAX_DET, end2end=True)
+    ours = postprocess(predictions[:, : 4 + nc], conf_thres=conf, original_size=None, max_det=_MAX_DET, end2end=True)
     rows = reference_rows[0]
     rows = rows[rows[:, 4] > conf]
     result = {"n_ref": len(rows), "n_ours": int(ours["num_detections"])}
@@ -165,6 +171,7 @@ def compare(bundle_path: str, weights: str, tol: float, json_out: str | None) ->
     load_report = {
         "family": model.family,
         "size": model.size,
+        "task": model.task,
         "missing": len(load.missing_keys),
         "unexpected": len(load.unexpected_keys),
         "n_params": n_params,
@@ -188,29 +195,40 @@ def compare(bundle_path: str, weights: str, tol: float, json_out: str | None) ->
                 out = net(x, end2end=True)
             flat = torch.cat([level.flatten(2) for level in out["raw_outputs"]], dim=2).cpu()
             predictions = out["predictions"].cpu()
+            nc = model.nb_classes
             row = {
                 "device": device,
                 "input": name,
                 "boxes_raw": _max_abs(flat[:, :4], ref["boxes_raw"]),
-                "scores_raw": _max_abs(flat[:, 4:], ref["scores_raw"]),
+                "scores_raw": _max_abs(flat[:, 4 : 4 + nc], ref["scores_raw"]),
                 "decoded": _max_abs(predictions, ref["decoded"]),
                 "final": {
-                    f"conf>{conf}": _final_detections(ref["detections"], predictions, conf)
+                    f"conf>{conf}": _final_detections(ref["detections"], predictions, conf, nc)
                     for conf in (_CONF, 0.0)
                 },
             }
             ok &= row["boxes_raw"] <= tol and row["scores_raw"] <= tol
+            # Segmentation: both sides must emit the mask outputs.
+            ok &= ("masks_raw" in ref) == ("protos" in out)
+            if "masks_raw" in ref and "protos" in out:
+                row["masks_raw"] = _max_abs(flat[:, 4 + nc :], ref["masks_raw"])
+                row["proto"] = _max_abs(out["protos"].cpu(), ref["proto"])
+                ok &= row["masks_raw"] <= tol and row["proto"] <= tol
             for final in row["final"].values():
                 ok &= final["n_ref"] == final["n_ours"] and final.get("class_mismatch", 1) == 0
             rows.append(row)
 
     print(f"load: {json.dumps(load_report)}")
-    print("| device | input | boxes_raw | scores_raw | decoded | detections | ref/ours | class mismatch | box | score |")
-    print("|---|---|---|---|---|---|---|---|---|---|")
+    print(
+        "| device | input | boxes_raw | scores_raw | masks_raw | proto | decoded | detections | ref/ours "
+        "| class mismatch | box | score |"
+    )
+    print("|---|---|---|---|---|---|---|---|---|---|---|---|")
     for r in rows:
+        seg = " | ".join(f"{r[k]:.2e}" if k in r else "-" for k in ("masks_raw", "proto"))
         for threshold, f in r["final"].items():
             print(
-                f"| {r['device']} | {r['input']} | {r['boxes_raw']:.2e} | {r['scores_raw']:.2e} | "
+                f"| {r['device']} | {r['input']} | {r['boxes_raw']:.2e} | {r['scores_raw']:.2e} | {seg} | "
                 f"{r['decoded']:.2e} | {threshold} | {f['n_ref']}/{f['n_ours']} | "
                 f"{f.get('class_mismatch', '-')} | {f.get('box_max_abs', float('nan')):.2e} | "
                 f"{f.get('score_max_abs', float('nan')):.2e} |"
