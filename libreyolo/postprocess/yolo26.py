@@ -107,10 +107,10 @@ def _top_pairs(scores, conf_thres: float, max_det: int):
     return flat // num_classes, best, flat % num_classes
 
 
-def _crop(masks, boxes):
+def crop_masks(masks, boxes):
     """Zero, in place, the pixels of ``(N, H, W)`` masks outside their xyxy boxes:
     a pixel stays when its column ``c`` has ``x1 <= c < x2`` and its row
-    ``r`` has ``y1 <= r < y2``."""
+    ``r`` has ``y1 <= r < y2``. Training crops the same way (:mod:`libreyolo.models.yolo26.loss`)."""
     _, height, width = masks.shape
     x1, y1, x2, y2 = torch.chunk(boxes[:, :, None].to(masks.device), 4, 1)
     columns = torch.arange(width, device=masks.device, dtype=x1.dtype)[None, None, :]
@@ -139,7 +139,7 @@ def canvas_masks(protos, coefficients, boxes):
     for start in range(0, len(logits), step):
         upsampled = F.interpolate(logits[None, start : start + step], canvas, mode="bilinear")[0]
         torch.gt(upsampled, 0, out=masks[start : start + step])
-    return _crop(masks, boxes)
+    return crop_masks(masks, boxes)
 
 
 def _original_masks(masks, letterbox, rule: MaskRule):
@@ -245,5 +245,6 @@ __all__ = [
     "VAL_IOU",
     "VAL_MASKS",
     "canvas_masks",
+    "crop_masks",
     "postprocess",
 ]
