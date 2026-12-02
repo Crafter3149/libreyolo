@@ -56,7 +56,9 @@ the same inputs and exits non-zero when a target is missed.
    ``--break bias-warmup`` (bias warmup starting at 0.1) and
    ``--break accumulate`` (nbs 32) must fail. A ``-seg`` checkpoint trains
    segmentation on coco128-seg (the ``coco128-seg`` folder under
-   ``--coco128``), its masks made as in 1.
+   ``--coco128``), its masks made as in 1; ``step-compare --owned-masks``
+   gives LibreYOLO each instance's owned pixels instead of its full mask,
+   as ``train_yolo26_e2e.py libreyolo-replay`` must.
 
        python weights/parity_yolo26_train.py step-reference --official yolo26n.pt --out step-n.pt
        python weights/parity_yolo26_train.py step-compare --bundle step-n.pt --weights LibreYOLO26n.pt
@@ -772,7 +774,14 @@ def step_reference(
 
 
 def step_compare(
-    bundle_path: str, weights: str, project: str, device: str, tol: float, broken: str | None, json_out: str | None
+    bundle_path: str,
+    weights: str,
+    project: str,
+    device: str,
+    tol: float,
+    broken: str | None,
+    json_out: str | None,
+    owned_masks: bool = False,
 ) -> int:
     from _conversion_utils import add_repo_root_to_path
 
@@ -810,7 +819,12 @@ def step_compare(
         # Divided on the device, as the official trainer does (a reciprocal multiply on CUDA).
         images = batch["images"].to(device).float() / 255
         made = (images, libreyolo_targets(data), [(640, 640)] * _STEP_BATCH, list(range(_STEP_BATCH)))
-        return (*made, libreyolo_masks(batch)) if "planes" in batch else made
+        if "planes" not in batch:
+            return made
+        if owned_masks:  # what libreyolo-replay can recover from a recorded official batch
+            instance = torch.arange(1, max(len(p) for p in batch["planes"]) + 1)[:, None, None]
+            return (*made, (batch["maps"][:, None] == instance).to(torch.uint8))
+        return (*made, libreyolo_masks(batch))
 
     def setup_data():
         trainer.num_classes = wrapper.nb_classes
@@ -932,6 +946,9 @@ def main() -> int:
     scmp.add_argument("--device", default=default_device)
     scmp.add_argument("--tol", type=float, default=1e-5)
     scmp.add_argument("--break", dest="broken", choices=("bias-warmup", "accumulate"))
+    scmp.add_argument("--owned-masks", action="store_true",
+                      help="segmentation: give LibreYOLO each instance's owned pixels (the official index map) "
+                      "instead of its full mask, as libreyolo-replay does")
     scmp.add_argument("--json", dest="json_out")
 
     args = parser.parse_args()
@@ -947,7 +964,9 @@ def main() -> int:
             args.official, args.out, args.coco128, args.run_length, args.epochs, args.project, args.device, args.amp
         )
         return 0
-    return step_compare(args.bundle, args.weights, args.project, args.device, args.tol, args.broken, args.json_out)
+    return step_compare(
+        args.bundle, args.weights, args.project, args.device, args.tol, args.broken, args.json_out, args.owned_masks
+    )
 
 
 if __name__ == "__main__":
