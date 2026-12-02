@@ -194,6 +194,7 @@ in preflight.
 | yolo1 | detect | ✓ | ✓ | ✓ | ✓ | ✓ |  |  |  |  | ✓ |  |  | ✓ |
 | yolo2 | detect | ✓ | ✓ | ✓ | ✓ | ✓ |  |  |  | ✓ |  |  |  | ✓ |
 | yolo26 | detect | ✓ | ✓ |  |  |  |  |  |  |  |  |  |  |  |
+| yolo26 | segment | ✓ | ✓ |  |  |  |  |  |  |  |  |  |  |  |
 | yolo3 | detect | ✓ | ✓ | ✓ | ✓ | ✓ |  |  |  | ✓ | ✓ |  |  | ✓ |
 | yolo4 | detect | ✓ | ✓ | ✓ | ✓ | ✓ |  |  |  | ✓ | ✓ |  |  | ✓ |
 | yolo7 | detect | ✓ | ✓ | ✓ | available | ✓ |  |  |  | ✓ | ✓ |  |  | ✓ |
@@ -516,6 +517,8 @@ A check mark applies only under any constraint listed here.
 - `yolo2` / `detect` / `coreai`: fixed family-native canvases (YOLO1 448, YOLO2 608, YOLO3 416, YOLO4 608); representative published trained checkpoints are covered on Apple hardware by direct named-output parity with a 3e-04 tolerance and a 100x input-sensitivity margin; Core AI graph preparation exactly folds Darknet inference batch normalization into the preceding convolutions because Core AI 0.4.1 does not preserve Darknet's epsilon-after-square-root formula
 - `yolo26` / `detect` / `onnx`: FP32; fixed imgsz square or canvas='stride' (ONNX dynamic height and width); backend postprocess needs torch and torchvision
 - `yolo26` / `detect` / `torchscript`: FP32; fixed imgsz square or canvas='stride' (ONNX dynamic height and width); backend postprocess needs torch and torchvision
+- `yolo26` / `segment` / `onnx`: FP32; fixed imgsz square or canvas='stride' (ONNX dynamic height and width); outputs output and protos; backend postprocess needs torch and torchvision
+- `yolo26` / `segment` / `torchscript`: FP32; fixed imgsz square or canvas='stride' (ONNX dynamic height and width); outputs output and protos; backend postprocess needs torch and torchvision
 - `yolo3` / `detect` / `executorch`: ExecuTorch 1.2, XNNPACK, CPU, FP32, batch 1, fixed input shape
 - `yolo3` / `detect` / `tensorrt`: FP32 with a fixed export canvas
 - `yolo3` / `detect` / `openvino`: fixed export canvas; YOLO1 requires 448x448
@@ -2668,6 +2671,17 @@ These converter paths are callable with the recorded validation context.
 - `yolo26` / `detect` / `tflite`: YOLO26 export to this format has not been run or measured; ONNX and TorchScript have.
 - `yolo26` / `detect` / `coreml`: YOLO26 export to this format has not been run or measured; ONNX and TorchScript have.
 - `yolo26` / `detect` / `coreai`: YOLO26 export to this format has not been run or measured; ONNX and TorchScript have.
+- `yolo26` / `segment` / `executorch`: YOLO26 export to this format has not been run or measured; ONNX and TorchScript have.
+- `yolo26` / `segment` / `tensorrt`: YOLO26 export to this format has not been run or measured; ONNX and TorchScript have.
+- `yolo26` / `segment` / `openvino`: YOLO26 export to this format has not been run or measured; ONNX and TorchScript have.
+- `yolo26` / `segment` / `paddle`: YOLO26 export to this format has not been run or measured; ONNX and TorchScript have.
+- `yolo26` / `segment` / `mnn`: YOLO26 export to this format has not been run or measured; ONNX and TorchScript have.
+- `yolo26` / `segment` / `rknn`: YOLO26 export to this format has not been run or measured; ONNX and TorchScript have.
+- `yolo26` / `segment` / `axelera`: YOLO26 export to this format has not been run or measured; ONNX and TorchScript have.
+- `yolo26` / `segment` / `ncnn`: YOLO26 export to this format has not been run or measured; ONNX and TorchScript have.
+- `yolo26` / `segment` / `tflite`: YOLO26 export to this format has not been run or measured; ONNX and TorchScript have.
+- `yolo26` / `segment` / `coreml`: YOLO26 export to this format has not been run or measured; ONNX and TorchScript have.
+- `yolo26` / `segment` / `coreai`: YOLO26 export to this format has not been run or measured; ONNX and TorchScript have.
 - `yolo3` / `detect` / `paddle`: This family and task have not been validated through the ONNX-to-Paddle conversion path.
 - `yolo3` / `detect` / `mnn`: MNN v1 has no implemented runtime contract for this family and task.
 - `yolo3` / `detect` / `rknn`: RKNN v1 is limited to the exact simulator-tested detection variants: YOLO9-t, YOLO9-E2E-t, YOLO-NAS-s, and PicoDet-s on RK3588.

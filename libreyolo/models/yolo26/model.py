@@ -481,8 +481,9 @@ class LibreYOLO26(BaseModel):
 
         The graph is :meth:`inference_network` (the unfused network with
         ``fuse=False``) holding the branch ``end2end`` selects now, and
-        returns the decoded predictions; the backend that loads the file runs
-        this family's NMS or top-K selection and letterbox restore, reading
+        returns the decoded predictions, and for segmentation the
+        prototypes; the backend that loads the file runs this family's NMS
+        or top-K selection, masks and letterbox restore, reading the task,
         the branch, the canvas policy, the stride and the class names from
         the file's metadata (:mod:`.export`).
 

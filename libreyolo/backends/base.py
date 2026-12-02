@@ -1577,10 +1577,12 @@ class BaseBackend(ABC):
         iou: float = 0.45,
         max_det: int = 300,
         multi_label: bool = False,
+        mask_rule=None,
     ):
         """Parse raw outputs into boxes, scores, classes, masks, OBB, and keypoints.
 
-        ``multi_label`` is read by YOLO26 only, as by its native postprocess.
+        ``multi_label`` and ``mask_rule`` (the native postprocess's ``masks``)
+        are read by YOLO26 only, as by its native postprocess.
         """
         orig_w, orig_h = original_size
 
@@ -1844,10 +1846,9 @@ class BaseBackend(ABC):
             )
             return boxes, scores, cls, None
         elif self.model_family == "yolo26":
-            boxes, scores, cls = self._parse_yolo26(
-                all_outputs, original_size, conf, ratio, iou, max_det, multi_label
+            return self._parse_yolo26(
+                all_outputs, original_size, conf, ratio, iou, max_det, multi_label, mask_rule
             )
-            return boxes, scores, cls, None
         else:
             parsed = self._parse_yolo9(
                 all_outputs, effective_imgsz, orig_w, orig_h, conf, iou, max_det
@@ -2586,13 +2587,24 @@ class BaseBackend(ABC):
         return boxes[valid], scores[valid], class_ids[valid]
 
     def _parse_yolo26(
-        self, all_outputs, original_size, conf, letterbox, iou, max_det, multi_label
+        self,
+        all_outputs,
+        original_size,
+        conf,
+        letterbox,
+        iou,
+        max_det,
+        multi_label,
+        mask_rule=None,
     ):
         """YOLO26 detections through the native postprocess: NMS or top-K, as
-        the export's head branch needs, then the restore through the
-        ``Letterbox`` the input was drawn with. It runs on the backend's CUDA
-        device, as native inference postprocesses where the network ran: in
-        float32 the restore and NMS can differ by an ulp between devices."""
+        the export's head branch needs, masks for segmentation by
+        ``mask_rule`` (the predictor's by default), then the restore through
+        the ``Letterbox`` the input was drawn with. It runs on the backend's
+        CUDA device, as native inference postprocesses where the network ran:
+        in float32 the restore and NMS can differ by an ulp between devices."""
+        from ..models.yolo26.export import postprocess_input
+        from ..postprocess.yolo26 import PREDICT_MASKS
         from ..postprocess.yolo26 import postprocess as yolo26_postprocess
         from ..preprocess.yolo26 import Letterbox
 
@@ -2601,11 +2613,12 @@ class BaseBackend(ABC):
                 "YOLO26 outputs are restored through the Letterbox the input was "
                 f"drawn with, got {type(letterbox).__name__}"
             )
-        output = torch.from_numpy(np.asarray(all_outputs[0])[:1])
-        if _is_pytorch_cuda_device(self.device) and torch.cuda.is_available():
-            output = output.to(self.device)
+        on_cuda = _is_pytorch_cuda_device(self.device) and torch.cuda.is_available()
+        outputs = [torch.from_numpy(np.asarray(output)[:1]) for output in all_outputs]
+        if on_cuda:
+            outputs = [output.to(self.device) for output in outputs]
         det = yolo26_postprocess(
-            output,
+            postprocess_input(self.task, outputs),
             conf_thres=conf,
             iou_thres=iou,
             letterbox=letterbox,
@@ -2613,14 +2626,17 @@ class BaseBackend(ABC):
             max_det=max_det,
             end2end=self.yolo26.end2end,
             multi_label=multi_label,
+            masks=mask_rule or PREDICT_MASKS,
         )
         if det["num_detections"] == 0:
             return (
                 np.zeros((0, 4), dtype=np.float32),
                 np.zeros((0,), dtype=np.float32),
                 np.zeros((0,), dtype=np.int64),
+                None,
             )
-        return det["boxes"].numpy(), det["scores"].numpy(), det["classes"].numpy()
+        masks = det["masks"].numpy() if "masks" in det else None
+        return det["boxes"].numpy(), det["scores"].numpy(), det["classes"].numpy(), masks
 
     def _parse_yolo9(
         self,
@@ -4877,6 +4893,7 @@ class BaseBackend(ABC):
             iou=iou_thres,
             max_det=max_det,
             multi_label=bool(kwargs.get("multi_label", False)),
+            mask_rule=kwargs.get("masks"),
         )
         boxes, max_scores, class_ids, masks, obb, keypoints = (
             self._unpack_parsed_outputs(parsed)
@@ -5014,6 +5031,17 @@ class BaseBackend(ABC):
             validator_cls = (
                 MaskRCNNValidator if self.task == "segment" else FasterRCNNValidator
             )
+        elif self.model_family == "yolo26":
+            from functools import partial
+
+            from ..models.yolo26.validator import VALIDATORS
+
+            # The task's validator; the official batches, each on its own
+            # canvas, when the export takes any stride-multiple canvas; the
+            # imgsz square otherwise.
+            validator_cls = partial(
+                VALIDATORS[self.task], rect=self.yolo26.canvas == "stride"
+            )
         elif self.task == "classify":
             validator_cls = ClassifyValidator
         elif self.task == "embed":
@@ -5059,16 +5087,6 @@ class BaseBackend(ABC):
             from ..models.fcos.validator import FCOSValidator
 
             validator_cls = FCOSValidator
-        elif self.model_family == "yolo26":
-            from functools import partial
-
-            from ..models.yolo26.validator import YOLO26Validator
-
-            # The official batches, each on its own canvas, when the export
-            # takes any stride-multiple canvas; the imgsz square otherwise.
-            validator_cls = partial(
-                YOLO26Validator, rect=self.yolo26.canvas == "stride"
-            )
         else:
             validator_cls = DetectionValidator
         validator = validator_cls(model=self, config=config)

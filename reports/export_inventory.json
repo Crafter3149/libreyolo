@@ -3311,7 +3311,8 @@
   "yolo26": {
     "class": "libreyolo.models.yolo26.model.LibreYOLO26",
     "tasks": [
-      "detect"
+      "detect",
+      "segment"
     ],
     "default_task": "detect",
     "sizes": {
@@ -3330,6 +3331,13 @@
     },
     "task_sizes": {
       "detect": {
+        "n": 640,
+        "s": 640,
+        "m": 640,
+        "l": 640,
+        "x": 640
+      },
+      "segment": {
         "n": 640,
         "s": 640,
         "m": 640,
