@@ -509,7 +509,15 @@ def _network_record(module: torch.nn.Module) -> dict:
     }
 
 
-def reference_val(official: str, data: str, out_dir: str, rect: bool | None, batch: int | None) -> None:
+def reference_val(
+    official: str,
+    data: str,
+    out_dir: str,
+    rect: bool | None,
+    batch: int | None,
+    eval_json: bool = True,
+    workers: int = 2,
+) -> None:
     import os
     import shutil
 
@@ -517,7 +525,11 @@ def reference_val(official: str, data: str, out_dir: str, rect: bool | None, bat
     from ultralytics import YOLO
 
     _fp32_only()
-    kwargs = {"data": data, "save_json": True, "plots": False, "device": 0, "workers": 2}
+    out = Path(out_dir)
+    kwargs = {
+        "data": data, "save_json": True, "plots": False, "device": 0, "workers": workers,
+        "project": str(out), "name": "run", "exist_ok": True,
+    }
     if rect is not None:
         kwargs["rect"] = rect
     if batch is not None:
@@ -538,6 +550,10 @@ def reference_val(official: str, data: str, out_dir: str, rect: bool | None, bat
             return b
 
         validator.preprocess = recording
+        if not eval_json:
+            # Keep the validator's own scorer and the saved predictions.json, skip its
+            # faster-coco-eval pass over that file (score it with ``score`` instead).
+            validator.eval_json = lambda stats: stats
 
     # The validator fuses this module in place; the hook sees the network that runs.
     model.model.register_forward_pre_hook(lambda mod, a: networks.append(_network_record(mod)) if not networks else None)
@@ -761,6 +777,7 @@ def libre_val(
     rect: bool,
     fuse_on: str = "device",
     scale_on: str = "cpu",
+    workers: int = 2,
 ) -> None:
     import shutil
 
@@ -793,7 +810,7 @@ def libre_val(
 
     YOLO26Validator._postprocess_predictions = recording
     out = Path(out_dir)
-    kwargs = {"data": data, "save_json": True, "plots": False, "workers": 2, "project": str(out), "name": "run", "exist_ok": True, "rect": rect}
+    kwargs = {"data": data, "save_json": True, "plots": False, "workers": workers, "project": str(out), "name": "run", "exist_ok": True, "rect": rect}
     if batch is not None:
         kwargs["batch"] = batch
     metrics = model.val(**kwargs)
@@ -907,6 +924,8 @@ def main() -> int:
     p.add_argument("--out", required=True)
     p.add_argument("--rect", type=_bool, default=None)
     p.add_argument("--batch", type=int, default=None)
+    p.add_argument("--eval-json", type=_bool, default=True, help="false: skip the official faster-coco-eval pass over predictions.json")
+    p.add_argument("--workers", type=int, default=2)
     p = steps.add_parser("reference-raw", help="(ref) official fused raw outputs on fixed canvases")
     p.add_argument("--official", required=True)
     p.add_argument("--bundle", required=True, help="a reference-predict bundle (its canvases and files)")
@@ -924,6 +943,7 @@ def main() -> int:
     p.add_argument("--rect", type=_bool, default=True)
     p.add_argument("--fuse-on", choices=("device", "cpu"), default="device", help="single factor: where BatchNorm is folded")
     p.add_argument("--scale-on", choices=("cpu", "device"), default="cpu", help="single factor: where the canvas is scaled to 0-1")
+    p.add_argument("--workers", type=int, default=2)
     p = steps.add_parser("compare-batches", help="per-batch canvases and image order of two val runs")
     p.add_argument("--ref", required=True, help="batches.json of the reference run")
     p.add_argument("--ours", required=True, help="batches.json of the LibreYOLO26 run")
@@ -941,13 +961,15 @@ def main() -> int:
             args.fuse_on, args.scale_on, args.layout,
         )
     elif args.step == "reference-val":
-        reference_val(args.official, args.data, args.out, args.rect, args.batch)
+        reference_val(args.official, args.data, args.out, args.rect, args.batch, args.eval_json, args.workers)
     elif args.step == "reference-raw":
         reference_raw(args.official, args.bundle, args.devices, args.out)
     elif args.step == "compare-raw":
         return compare_raw(args.ref, args.weights)
     elif args.step == "libre-val":
-        libre_val(args.weights, args.data, args.out, args.end2end, args.batch, args.rect, args.fuse_on, args.scale_on)
+        libre_val(
+            args.weights, args.data, args.out, args.end2end, args.batch, args.rect, args.fuse_on, args.scale_on, args.workers
+        )
     elif args.step == "compare-batches":
         return compare_batches(args.ref, args.ours, args.annotations)
     else:
