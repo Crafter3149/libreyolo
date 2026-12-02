@@ -81,7 +81,9 @@ val(), COCO val2017 (``--data`` is a dataset yaml whose ``path`` holds
    JSON, its own metrics, the BatchNorm count and layout of the network
    that ran, and each batch's canvas and image files (``batches.json``).
 4. ``libre-val`` runs ``LibreYOLO26.val()`` with its defaults (``--rect
-   false`` for the square canvas) and writes the same files.
+   false`` for the square canvas) and writes the same files; ``--fuse-on
+   cpu`` and ``--scale-on device`` are the official CUDA single factors of
+   ``compare-predict`` (its batches are contiguous already).
    ``compare-batches`` compares two ``batches.json``: the canvas of every
    batch, the images each batch holds and their order. An image at another
    position counts as equal only when it swapped with one of the same aspect
@@ -317,6 +319,31 @@ def _break_mask_upsampling() -> None:
     F.interpolate = nearest
 
 
+def _official_cuda_factors(model, fuse_on: str, scale_on: str, layout: str) -> None:
+    """Single factors: make ``model`` fold BatchNorm on the CPU before moving the
+    network to its device, scale its input to 0-1 on the device, or make its
+    input contiguous, as the official ``YOLO(...).predict()`` and ``val()`` do."""
+    if fuse_on == "cpu":
+        import copy
+
+        from libreyolo.models.yolo26.nn import fused_network
+
+        on_cpu = fused_network(copy.deepcopy(model.model).cpu()).to(model.device, memory_format=torch.contiguous_format)
+        model.inference_network = lambda: on_cpu
+    if scale_on == "cpu" and layout == "as-drawn":
+        return
+    forward = model._forward
+
+    def official_input(x):
+        if scale_on == "device":  # the exact uint8 values, scaled where the official code scales them
+            x = (x * 255).round().div_(255)
+        if layout == "contiguous":
+            x = x.contiguous()
+        return forward(x)
+
+    model._forward = official_input
+
+
 def compare_predict(
     bundle_path: str,
     weights: str,
@@ -347,22 +374,12 @@ def compare_predict(
         raise SystemExit(f"{bundle_path} holds segmentation results; {weights} is a {model.task} model")
     if negative == "nearest":
         _break_mask_upsampling()
-    if fuse_on == "cpu":
-        import copy
-
-        from libreyolo.models.yolo26.nn import fused_network
-
-        on_cpu = fused_network(copy.deepcopy(model.model).cpu()).to(model.device, memory_format=torch.contiguous_format)
-        model.inference_network = lambda: on_cpu
+    _official_cuda_factors(model, fuse_on, scale_on, layout)
     seen: dict = {}
     forward = model._forward
 
     def recording_forward(x):
         seen["x"] = x.detach()
-        if scale_on == "device":  # the exact uint8 values, scaled where the official predictor scales them
-            x = (x * 255).round().div_(255)
-        if layout == "contiguous":
-            x = x.contiguous()
         return forward(x)
 
     model._forward = recording_forward
@@ -735,7 +752,16 @@ def compare_raw(ref_path: str, weights: str) -> int:
     return 0 if ok else 1
 
 
-def libre_val(weights: str, data: str, out_dir: str, end2end: bool, batch: int | None, rect: bool) -> None:
+def libre_val(
+    weights: str,
+    data: str,
+    out_dir: str,
+    end2end: bool,
+    batch: int | None,
+    rect: bool,
+    fuse_on: str = "device",
+    scale_on: str = "cpu",
+) -> None:
     import shutil
 
     from _conversion_utils import add_repo_root_to_path
@@ -747,6 +773,7 @@ def libre_val(weights: str, data: str, out_dir: str, end2end: bool, batch: int |
     _fp32_only()
     model = LibreYOLO(weights, device="cuda" if torch.cuda.is_available() else "cpu")
     model.end2end = end2end
+    _official_cuda_factors(model, fuse_on, scale_on, "as-drawn")
     batches: list = []
     networks: list = []
     postprocess = YOLO26Validator._postprocess_predictions
@@ -781,7 +808,10 @@ def libre_val(weights: str, data: str, out_dir: str, end2end: bool, batch: int |
     config = yaml.safe_load((run / "config.yaml").read_text())
     names = ("batch_size", "imgsz", "conf_thres", "iou_thres", "max_det", "half", "device")
     summary = {
-        "settings": {**kwargs, "end2end": end2end, "fuse": model.fuse, **{k: config.get(k) for k in names}},
+        "settings": {
+            **kwargs, "end2end": end2end, "fuse": model.fuse, "fuse_on": fuse_on, "scale_on": scale_on,
+            **{k: config.get(k) for k in names},
+        },
         "network": networks[0],
         "own_metrics": {
             k: float(v)
@@ -892,6 +922,8 @@ def main() -> int:
     p.add_argument("--end2end", type=_bool, default=False)
     p.add_argument("--batch", type=int, default=None)
     p.add_argument("--rect", type=_bool, default=True)
+    p.add_argument("--fuse-on", choices=("device", "cpu"), default="device", help="single factor: where BatchNorm is folded")
+    p.add_argument("--scale-on", choices=("cpu", "device"), default="cpu", help="single factor: where the canvas is scaled to 0-1")
     p = steps.add_parser("compare-batches", help="per-batch canvases and image order of two val runs")
     p.add_argument("--ref", required=True, help="batches.json of the reference run")
     p.add_argument("--ours", required=True, help="batches.json of the LibreYOLO26 run")
@@ -915,7 +947,7 @@ def main() -> int:
     elif args.step == "compare-raw":
         return compare_raw(args.ref, args.weights)
     elif args.step == "libre-val":
-        libre_val(args.weights, args.data, args.out, args.end2end, args.batch, args.rect)
+        libre_val(args.weights, args.data, args.out, args.end2end, args.batch, args.rect, args.fuse_on, args.scale_on)
     elif args.step == "compare-batches":
         return compare_batches(args.ref, args.ours, args.annotations)
     else:

@@ -41,7 +41,7 @@ from ...validation.preprocessors import YOLO26ValPreprocessor
 from ..base import BaseModel
 from .config import YOLO26Config
 from .nn import HEADS, STRIDES, YOLO26_SIZES, LibreYOLO26Model, fused_network
-from .validator import YOLO26Validator
+from .validator import VALIDATORS, YOLO26Validator
 
 _STEM_KEY = "backbone.stem.conv.weight"
 _STAGE1_BLOCK_KEY_RE = re.compile(r"backbone\.stage1\.m\.\d+\.cv1\.conv\.weight")
@@ -211,11 +211,13 @@ class LibreYOLO26(BaseModel):
         NMS IoU 0.7, and with ``rect`` the official batches: images sorted by
         aspect ratio, each batch on its own stride-aligned canvas
         (:class:`~.validator.YOLO26Validator`). ``rect=False`` puts every
-        image on the ``imgsz`` square, in dataset order.
+        image on the ``imgsz`` square, in dataset order. A segment model is
+        validated with :class:`~.validator.YOLO26SegValidator`: box and mask
+        metrics, the masks as the official validator draws them.
         """
         if not isinstance(rect, bool):
             raise TypeError(f"rect must be True or False, got {rect!r}")
-        self.validator_class = partial(YOLO26Validator, rect=rect)
+        self.validator_class = partial(VALIDATORS[self.task], rect=rect)
         return super().val(data, batch, imgsz, conf, iou, *args, **kwargs)
 
     def _init_model(self) -> nn.Module:

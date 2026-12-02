@@ -760,8 +760,9 @@ def test_a_batch_holds_one_canvas_and_one_placement_per_image():
         a.apply(np.zeros((481, 640, 3), dtype=np.uint8))
 
 
-def _yolo_val_split(root, sizes):
-    """A YOLO-format val split: one flat gray image per size, each holding one class-0 box."""
+def _yolo_val_split(root, sizes, label: str = "0 0.5 0.5 0.5 0.5"):
+    """A YOLO-format val split: one flat gray image per size, each holding one class-0
+    object, by default the box of the image's central half."""
     import cv2
 
     images, labels = root / "images" / "val", root / "labels" / "val"
@@ -769,7 +770,7 @@ def _yolo_val_split(root, sizes):
     labels.mkdir(parents=True)
     for i, (height, width) in enumerate(sizes):
         cv2.imwrite(str(images / f"{i}.png"), np.full((height, width, 3), 30 + 40 * i, np.uint8))
-        (labels / f"{i}.txt").write_text("0 0.5 0.5 0.5 0.5\n")
+        (labels / f"{i}.txt").write_text(label + "\n")
     data = root / "data.yaml"
     data.write_text(f"path: {root.as_posix()}\nval: images/val\nnames:\n  0: thing\n")
     return data
@@ -943,3 +944,58 @@ def test_detection_predict_has_no_masks():
     model = _random_model()
     image = Image.fromarray(np.zeros((64, 64, 3), dtype=np.uint8))
     assert model.predict(image, conf=0.0, max_det=5).masks is None
+
+
+# =============================================================================
+# Segmentation validation
+# =============================================================================
+
+
+@pytest.mark.parametrize(("task", "validator"), [("detect", "YOLO26Validator"), ("segment", "YOLO26SegValidator")])
+def test_val_picks_the_validator_of_the_task(tmp_path, monkeypatch, task, validator):
+    import libreyolo.models.base.model as base
+
+    model = _random_model(task=task)
+    seen = {}
+
+    def stop(self, *args, **kwargs):
+        seen["validator"] = self.validator_class
+        raise RuntimeError("stop")
+
+    monkeypatch.setattr(base.BaseModel, "val", stop)
+    with pytest.raises(RuntimeError, match="stop"):
+        model.val(data=str(tmp_path / "data.yaml"))
+    assert seen["validator"].func.__name__ == validator
+
+
+def test_segment_val_scores_boxes_and_masks_on_the_official_batches(tmp_path, monkeypatch):
+    # The label is the polygon of the box the forward predicts; its mask fills that box.
+    square = "0 0.25 0.25 0.75 0.25 0.75 0.75 0.25 0.75"
+    data = _yolo_val_split(tmp_path / "data", [(480, 640), (315, 640), (640, 427), (500, 500)], label=square)
+    model = _random_model(nb_classes=1, task="segment")
+    rules = []
+
+    def forward(images):
+        batch, _, height, width = images.shape
+        coefficients = torch.zeros(batch, NUM_MASKS, 1)
+        coefficients[:, 0] = 1.0
+        protos = torch.zeros(batch, NUM_MASKS, height // 4, width // 4)
+        protos[:, 0] = 1.0  # positive everywhere: the mask is the box
+        predictions = torch.cat((_box_on_drawn_content(images), coefficients), dim=1)
+        return {"predictions": predictions, "protos": protos}
+
+    postprocess = model._postprocess
+
+    def recording(*args, **kwargs):
+        rules.append(kwargs.get("masks"))
+        return postprocess(*args, **kwargs)
+
+    monkeypatch.setattr(model, "_forward", forward)
+    monkeypatch.setattr(model, "_postprocess", recording)
+    metrics = model.val(
+        data=str(data), batch=2, workers=0, verbose=False, project=str(tmp_path / "runs"), name="val",
+    )
+    assert rules and all(rule is VAL_MASKS for rule in rules)
+    assert metrics["metrics/mAP50(B)"] > 0.99
+    assert metrics["metrics/mAP50(M)"] > 0.99
+    assert metrics["metrics/mAP50-95(M)"] > 0.8
