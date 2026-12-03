@@ -31,25 +31,32 @@ import torch
 import torch.nn as nn
 from PIL import Image
 
-from ...postprocess.yolo26 import PREDICT_IOU, VAL_IOU, postprocess
+from ...postprocess.yolo26 import PREDICT_IOU, PREDICT_MASKS, VAL_IOU, MaskRule, postprocess
 from ...preprocess.yolo26 import Letterbox, preprocess_image, preprocess_numpy
+from ...tasks import task_to_suffix
 from ...training.callbacks import TrainCallbacks
 from ...training.ddp_spawn import ddp_aware
 from ...utils.image_loader import ImageInput
 from ...validation.preprocessors import YOLO26ValPreprocessor
 from ..base import BaseModel
 from .config import YOLO26Config
-from .nn import STRIDES, YOLO26_SIZES, LibreYOLO26Model, fused_network
-from .validator import YOLO26Validator
+from .nn import HEADS, STRIDES, YOLO26_SIZES, LibreYOLO26Model, fused_network
+from .validator import VALIDATORS, YOLO26Validator
 
 _STEM_KEY = "backbone.stem.conv.weight"
 _STAGE1_BLOCK_KEY_RE = re.compile(r"backbone\.stage1\.m\.\d+\.cv1\.conv\.weight")
 _CLASS_OUTPUT_KEY = "head.one_to_one_cls.0.2.weight"
+_PROTO_KEY_PREFIX = "head.proto."
 _UNPUBLISHED_REASON = (
     "Convert an official yolo26 checkpoint with weights/convert_yolo26_weights.py "
     "and load the converted file by path."
 )
 _TRAIN_DEFAULTS = YOLO26Config()
+
+
+def _weight_name(size: str, task: str) -> str:
+    suffix = task_to_suffix(task)
+    return f"LibreYOLO26{size}" + (f"-{suffix}" if suffix else "")
 
 
 class LibreYOLO26(BaseModel):
@@ -85,8 +92,8 @@ class LibreYOLO26(BaseModel):
     FILENAME_PREFIX = "LibreYOLO26"
     WEIGHT_EXT = ".pt"
     INPUT_SIZES = {size: 640 for size in YOLO26_SIZES}
-    TASK_INPUT_SIZES = {"detect": INPUT_SIZES}
-    SUPPORTED_TASKS = ("detect",)
+    TASK_INPUT_SIZES = dict.fromkeys(HEADS, INPUT_SIZES)
+    SUPPORTED_TASKS = tuple(HEADS)
     DEFAULT_TASK = "detect"
     TRAIN_CONFIG = YOLO26Config
     RESUME_RESTORES_TRAIN_ARGS = True
@@ -94,7 +101,7 @@ class LibreYOLO26(BaseModel):
     validator_class = YOLO26Validator
     # P5 maps are concatenated with upsampled ones: sides must be multiples of 32.
     IMGSZ_STRIDE = 32
-    UNPUBLISHED_WEIGHTS = {f"LibreYOLO26{size}": _UNPUBLISHED_REASON for size in YOLO26_SIZES}
+    UNPUBLISHED_WEIGHTS = {_weight_name(size, task): _UNPUBLISHED_REASON for size in YOLO26_SIZES for task in HEADS}
 
     # =====================================================================
     # Registry classmethods
@@ -123,6 +130,26 @@ class LibreYOLO26(BaseModel):
     def detect_nb_classes(cls, weights_dict: dict) -> Optional[int]:
         tensor = weights_dict.get(_CLASS_OUTPUT_KEY)
         return None if tensor is None else int(tensor.shape[0])
+
+    @classmethod
+    def detect_checkpoint_task(cls, weights_dict: dict) -> Optional[str]:
+        """``"segment"`` when the tensors hold the prototype module, ``"detect"`` otherwise."""
+        if not cls.can_load(weights_dict):
+            return None
+        segment = any(isinstance(k, str) and k.startswith(_PROTO_KEY_PREFIX) for k in weights_dict)
+        return "segment" if segment else "detect"
+
+    def _validate_loaded_state_dict_for_task(self, state_dict: dict, checkpoint: dict | None = None) -> None:
+        held = self.detect_checkpoint_task(state_dict)
+        if held is not None and held != self.task:
+            raise RuntimeError(
+                f"This YOLO26 checkpoint holds a {held} head, but the model was initialized "
+                f"for task='{self.task}'. Pass task='{held}' or load it with LibreYOLO(path)."
+            )
+
+    @property
+    def _is_segmentation(self) -> bool:
+        return self.task == "segment"
 
     @classmethod
     def convert_upstream_state_dict(cls, state_dict: dict) -> Optional[dict]:
@@ -184,15 +211,17 @@ class LibreYOLO26(BaseModel):
         NMS IoU 0.7, and with ``rect`` the official batches: images sorted by
         aspect ratio, each batch on its own stride-aligned canvas
         (:class:`~.validator.YOLO26Validator`). ``rect=False`` puts every
-        image on the ``imgsz`` square, in dataset order.
+        image on the ``imgsz`` square, in dataset order. A segment model is
+        validated with :class:`~.validator.YOLO26SegValidator`: box and mask
+        metrics, the masks as the official validator draws them.
         """
         if not isinstance(rect, bool):
             raise TypeError(f"rect must be True or False, got {rect!r}")
-        self.validator_class = partial(YOLO26Validator, rect=rect)
+        self.validator_class = partial(VALIDATORS[self.task], rect=rect)
         return super().val(data, batch, imgsz, conf, iou, *args, **kwargs)
 
     def _init_model(self) -> nn.Module:
-        return LibreYOLO26Model(size=self.size, nb_classes=self.nb_classes)
+        return LibreYOLO26Model(size=self.size, nb_classes=self.nb_classes, task=self.task)
 
     # The fused network and the state of self.model it was built from.
     _fused: Optional[Tuple[tuple, LibreYOLO26Model]] = None
@@ -268,15 +297,19 @@ class LibreYOLO26(BaseModel):
         *,
         ratio: Letterbox,
         multi_label: bool = False,
+        masks: MaskRule = PREDICT_MASKS,
         **kwargs,
     ) -> Dict:
-        """Detections in original-image pixels.
+        """Detections in original-image pixels, with ``(N, H, W)`` bool masks
+        on the original image for segmentation.
 
         ``ratio`` is the :class:`Letterbox` the input was drawn with: the
         predict paths hand back the one :meth:`_preprocess` returned, the
         validator the one of the image's batch. ``multi_label`` lets an
         anchor enter NMS once per class above ``conf_thres``, as the official
         validator does; the official predictor keeps one class per anchor.
+        ``masks`` is the official predictor's mask rule unless the validator
+        passes its own (:mod:`libreyolo.postprocess.yolo26`).
         """
         if not isinstance(ratio, Letterbox):
             raise TypeError(f"ratio must be the Letterbox the input was drawn with, got {type(ratio).__name__}")
@@ -289,6 +322,7 @@ class LibreYOLO26(BaseModel):
             max_det=max_det,
             end2end=self.end2end,
             multi_label=multi_label,
+            masks=masks,
         )
 
     # =====================================================================
@@ -320,10 +354,11 @@ class LibreYOLO26(BaseModel):
         loggers=None,
         **kwargs,
     ) -> dict:
-        """Train YOLO26 detection on a dataset.
+        """Train YOLO26 detection or segmentation (the model's task) on a dataset.
 
-        Trains both head branches with the official YOLO26 loss, label
-        assignment and progressive branch weighting, and its optimizer
+        Trains both head branches with the official YOLO26 loss of the task
+        (segmentation: mask-aware assignment, instance mask and semantic
+        terms), label assignment and progressive branch weighting, and its optimizer
         (``optimizer="auto"``: MuSGD for runs over 10000 nominal steps, else
         AdamW), warmup, per-epoch learning-rate decay, gradient accumulation
         to ``nbs=64``, gradient clipping and EMA. Further options are the
@@ -446,8 +481,9 @@ class LibreYOLO26(BaseModel):
 
         The graph is :meth:`inference_network` (the unfused network with
         ``fuse=False``) holding the branch ``end2end`` selects now, and
-        returns the decoded predictions; the backend that loads the file runs
-        this family's NMS or top-K selection and letterbox restore, reading
+        returns the decoded predictions, and for segmentation the
+        prototypes; the backend that loads the file runs this family's NMS
+        or top-K selection, masks and letterbox restore, reading the task,
         the branch, the canvas policy, the stride and the class names from
         the file's metadata (:mod:`.export`).
 

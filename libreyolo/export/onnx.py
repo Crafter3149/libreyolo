@@ -318,7 +318,15 @@ def export_onnx(
             "detection-only in LibreYOLO."
         )
 
-    if is_mask_rcnn or is_faster_rcnn:
+    if model_family == "yolo26":
+        # The family's output table: names per task, and the axes that follow
+        # the canvas when each image has its own stride-multiple canvas.
+        from ..models.yolo26.export import onnx_outputs
+
+        output_names, dynamic_axes = onnx_outputs(
+            task or "detect", metadata.get("canvas", "fixed"), dynamic
+        )
+    elif is_mask_rcnn or is_faster_rcnn:
         output_names = ["boxes", "scores", "labels"]
         if is_mask_rcnn and task == "segment":
             output_names.append("masks")
@@ -627,14 +635,6 @@ def export_onnx(
         dynamic_axes = (
             {"images": {0: "batch"}, "output": {0: "batch"}} if dynamic else None
         )
-        if model_family == "yolo26" and metadata.get("canvas") == "stride":
-            # Each image on its own stride-multiple canvas: the height, width
-            # and anchor count vary as well.
-            batch_axis = {0: "batch"} if dynamic else {}
-            dynamic_axes = {
-                "images": {**batch_axis, 2: "height", 3: "width"},
-                "output": {**batch_axis, 2: "anchors"},
-            }
 
     input_names = ["input"] if model_family == "rfdetr" else ["images"]
     return _export_onnx_graph(

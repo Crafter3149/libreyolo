@@ -1,4 +1,4 @@
-"""Unit tests for LibreYOLO26 (YOLO26 detection inference; training is test_yolo26_train.py).
+"""Unit tests for LibreYOLO26 (YOLO26 detection and segmentation inference; training is test_yolo26_train.py).
 
 PR-gate safe: no real weights, no network. Numerical parity against the
 official checkpoints is ``weights/parity_yolo26.py`` (network) and
@@ -23,36 +23,49 @@ from libreyolo.models.yolo26.convert import (
     UPSTREAM_PREFIXES,
     convert_upstream,
     is_upstream_state_dict,
+    upstream_task,
     upstream_to_native_key,
 )
 from libreyolo.models.yolo26.nn import (
+    NUM_MASKS,
     YOLO26_SIZES,
     LibreYOLO26Model,
     YOLO26Head,
     fused_network,
     official_memory_format,
 )
-from libreyolo.postprocess.yolo26 import postprocess
+from libreyolo.postprocess.yolo26 import PREDICT_MASKS, VAL_MASKS, canvas_masks, postprocess
 from libreyolo.preprocess.yolo26 import Letterbox, ValBatch, val_batches, val_letterbox
 from libreyolo.utils.serialization import build_class_names, wrap_libreyolo_checkpoint
 from libreyolo.validation.preprocessors import YOLO26ValPreprocessor
 
 pytestmark = [pytest.mark.unit, pytest.mark.yolo26]
 
-# Parameter and state-tensor counts of the official yolo26{n,s,m,l,x}.pt.
+# Parameter and state-tensor counts of the official yolo26{n,s,m,l,x}.pt
+# and yolo26{n,s,m,l,x}-seg.pt.
 OFFICIAL_COUNTS = {
-    "n": (2_572_280, 708),
-    "s": (10_009_784, 708),
-    "m": (21_896_248, 768),
-    "l": (26_299_704, 1092),
-    "x": (58_993_368, 1092),
+    "detect": {
+        "n": (2_572_280, 708),
+        "s": (10_009_784, 708),
+        "m": (21_896_248, 768),
+        "l": (26_299_704, 1092),
+        "x": (58_993_368, 1092),
+    },
+    "segment": {
+        "n": (3_126_280, 844),
+        "s": (11_505_800, 844),
+        "m": (27_112_072, 904),
+        "l": (31_515_528, 1228),
+        "x": (70_693_800, 1228),
+    },
 }
+TASKS = tuple(OFFICIAL_COUNTS)
 
 
 @lru_cache(maxsize=None)
-def _state_dict(size: str) -> dict:
+def _state_dict(size: str, task: str = "detect") -> dict:
     torch.manual_seed(0)
-    return LibreYOLO26Model(size).state_dict()
+    return LibreYOLO26Model(size, task=task).state_dict()
 
 
 def _official_layout(native: dict) -> dict:
@@ -65,19 +78,22 @@ def _official_layout(native: dict) -> dict:
     return out
 
 
+@pytest.mark.parametrize("task", TASKS)
 @pytest.mark.parametrize("size", list(YOLO26_SIZES))
-def test_every_size_has_the_official_parameter_layout(size):
-    model = LibreYOLO26Model(size)
-    n_params, n_tensors = OFFICIAL_COUNTS[size]
+def test_every_size_has_the_official_parameter_layout(size, task):
+    model = LibreYOLO26Model(size, task=task)
+    n_params, n_tensors = OFFICIAL_COUNTS[task][size]
     assert sum(p.numel() for p in model.parameters()) == n_params
     assert len(model.state_dict()) == n_tensors
 
 
+@pytest.mark.parametrize("task", TASKS)
 @pytest.mark.parametrize("size", list(YOLO26_SIZES))
-def test_detect_size_and_classes_from_tensors(size):
-    sd = _state_dict(size)
+def test_detect_size_classes_and_task_from_tensors(size, task):
+    sd = _state_dict(size, task)
     assert LibreYOLO26.detect_size(sd) == size
     assert LibreYOLO26.detect_nb_classes(sd) == 80
+    assert LibreYOLO26.detect_checkpoint_task(sd) == task
 
 
 @pytest.mark.parametrize(
@@ -90,11 +106,11 @@ def test_eval_forward_decodes_the_selected_branch(end2end, box, cls):
     with torch.no_grad():
         out = model(x, end2end=end2end)
         features = model.neck(*model.backbone(x))
-        expected = YOLO26Head.branch(features, getattr(model.head, box), getattr(model.head, cls))
+        expected = YOLO26Head.branch(features, (getattr(model.head, box), getattr(model.head, cls)))
     assert out["predictions"].shape == (1, 84, 40 * 40 + 20 * 20 + 10 * 10)
     for got, want in zip(out["raw_outputs"], expected):
         torch.testing.assert_close(got, want)
-    torch.testing.assert_close(out["predictions"], YOLO26Head.decode(expected))
+    torch.testing.assert_close(out["predictions"], model.head.decode(expected))
     model.head.export = True
     with torch.no_grad():
         assert model(x, end2end=end2end).shape == (1, 84, 2100)
@@ -132,7 +148,7 @@ def test_decode_offsets_distances_from_cell_centers():
         level = torch.zeros(1, 4 + 2, 1, 1)
         level[0, :4, 0, 0] = torch.tensor([1.0, 2.0, 3.0, 4.0])
         raw.append(level)
-    decoded = YOLO26Head.decode(raw)
+    decoded = YOLO26Head((8, 8, 8), num_classes=2).decode(raw)
     expected_boxes = torch.tensor(
         [[(0.5 - 1) * s, (0.5 - 2) * s, (0.5 + 3) * s, (0.5 + 4) * s] for s in (8, 16, 32)]
     ).T
@@ -142,7 +158,7 @@ def test_decode_offsets_distances_from_cell_centers():
 
 def test_decode_uses_row_major_cell_order():
     level = torch.zeros(1, 5, 2, 3)  # H=2, W=3
-    decoded = YOLO26Head.decode([level, torch.zeros(1, 5, 1, 1), torch.zeros(1, 5, 1, 1)])
+    decoded = YOLO26Head((8, 8, 8), num_classes=1).decode([level, torch.zeros(1, 5, 1, 1), torch.zeros(1, 5, 1, 1)])
     centers_x = decoded[0, 0, :6] / 8
     centers_y = decoded[0, 1, :6] / 8
     assert centers_x.tolist() == [0.5, 1.5, 2.5, 0.5, 1.5, 2.5]
@@ -244,7 +260,140 @@ def test_missing_weights_point_to_the_converter():
 
 def test_port_constants_are_declared_on_the_class():
     assert LibreYOLO26.__dict__["WEIGHT_EXT"] == ".pt"
-    assert LibreYOLO26.__dict__["TASK_INPUT_SIZES"] == {"detect": {s: 640 for s in YOLO26_SIZES}}
+    assert LibreYOLO26.__dict__["SUPPORTED_TASKS"] == ("detect", "segment")
+    assert LibreYOLO26.__dict__["TASK_INPUT_SIZES"] == {task: {s: 640 for s in YOLO26_SIZES} for task in TASKS}
+
+
+# =============================================================================
+# Segmentation network: the detection network plus mask coefficients and prototypes
+# =============================================================================
+
+
+def _seg_model_with_distinct_branches() -> LibreYOLO26Model:
+    torch.manual_seed(0)
+    model = LibreYOLO26Model("n", task="segment").eval()
+    with torch.no_grad():
+        for p in model.head.one_to_one_mask.parameters():
+            p.add_(torch.randn_like(p) * 0.1)
+    return model
+
+
+@pytest.mark.parametrize(("end2end", "mask"), [(False, "one_to_many_mask"), (True, "one_to_one_mask")])
+def test_segment_eval_appends_the_branch_mask_coefficients_and_emits_prototypes(end2end, mask):
+    model = _seg_model_with_distinct_branches()
+    detect = LibreYOLO26Model("n").eval()
+    detect.load_state_dict({k: v for k, v in model.state_dict().items() if k in detect.state_dict()})
+    x = torch.rand(1, 3, 128, 160)
+    with torch.no_grad():
+        out = model(x, end2end=end2end)
+        boxes_scores = detect(x, end2end=end2end)["predictions"]
+        features = model.neck(*model.backbone(x))
+        coefficients = torch.cat([tower(f).flatten(2) for tower, f in zip(getattr(model.head, mask), features)], 2)
+    anchors = 16 * 20 + 8 * 10 + 4 * 5
+    assert out["predictions"].shape == (1, 84 + NUM_MASKS, anchors)
+    # The detection channels are the detection network's; the mask channels are raw tower outputs.
+    torch.testing.assert_close(out["predictions"][:, :84], boxes_scores)
+    torch.testing.assert_close(out["predictions"][:, 84:], coefficients)
+    assert out["protos"].shape == (1, NUM_MASKS, 32, 40)
+    model.head.export = True
+    with torch.no_grad():
+        predictions, protos = model(x, end2end=end2end)
+    torch.testing.assert_close(predictions, out["predictions"])
+    torch.testing.assert_close(protos, out["protos"])
+
+
+def test_segment_prototypes_do_not_depend_on_the_branch():
+    model = _seg_model_with_distinct_branches()
+    x = torch.rand(1, 3, 64, 96)
+    with torch.no_grad():
+        assert not torch.equal(model(x)["predictions"], model(x, end2end=True)["predictions"])
+        assert torch.equal(model(x)["protos"], model(x, end2end=True)["protos"])
+
+
+def test_segment_training_forward_adds_prototypes_and_semantic_logits():
+    model = LibreYOLO26Model("n", nb_classes=3, task="segment").train()
+    out = model(torch.zeros(2, 3, 64, 96))
+    assert set(out) == {"one_to_many", "one_to_one", "protos", "semantic"}
+    assert [tuple(r.shape) for r in out["one_to_one"]] == [(2, 7 + NUM_MASKS, 8, 12), (2, 7 + NUM_MASKS, 4, 6), (2, 7 + NUM_MASKS, 2, 3)]
+    assert out["protos"].shape == (2, NUM_MASKS, 16, 24)
+    assert out["semantic"].shape == (2, 3, 8, 12)
+
+
+def test_segment_fused_network_computes_the_loaded_one():
+    model = _seg_model_with_distinct_branches()
+    for module in model.modules():
+        if isinstance(module, torch.nn.BatchNorm2d):
+            module.running_mean.uniform_(-0.5, 0.5)
+            module.running_var.uniform_(0.5, 2.0)
+    fused = fused_network(model)
+    assert _batchnorms(fused) == 0
+    x = torch.rand(1, 3, 96, 128)
+    with torch.no_grad():
+        for end2end in (False, True):
+            want, got = model(x, end2end=end2end), fused(x, end2end=end2end)
+            torch.testing.assert_close(got["predictions"], want["predictions"], rtol=1e-4, atol=1e-4)
+            torch.testing.assert_close(got["protos"], want["protos"], rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.parametrize(
+    ("official", "native"),
+    [
+        ("model.23.cv4.0.0.conv.weight", "head.one_to_many_mask.0.0.conv.weight"),
+        ("model.23.one2one_cv4.2.2.bias", "head.one_to_one_mask.2.2.bias"),
+        ("model.23.proto.feat_refine.1.bn.running_var", "head.proto.feat_refine.1.bn.running_var"),
+        ("model.23.proto.upsample.weight", "head.proto.upsample.weight"),
+        ("model.23.proto.semseg.2.weight", "head.proto.semseg.2.weight"),
+    ],
+)
+def test_official_segment_keys_map_to_native_names(official, native):
+    assert upstream_to_native_key(official) == native
+
+
+def test_convert_upstream_segment_strict_loads_and_names_the_task():
+    official = _official_layout(_state_dict("n", "segment"))
+    assert is_upstream_state_dict(official)
+    assert upstream_task(official) == "segment"
+    assert upstream_task(_official_layout(_state_dict("n"))) == "detect"
+    LibreYOLO26Model("n", task="segment").load_state_dict(convert_upstream(official), strict=True)
+
+
+def test_exactly_one_family_claims_yolo26_segment_tensors():
+    sd = _state_dict("n", "segment")
+    assert [cls for cls in BaseModel._registry if cls.can_load(sd)] == [LibreYOLO26]
+
+
+@pytest.mark.parametrize("source", ["checkpoint", "official state dict"])
+def test_factory_loads_a_segment_checkpoint_as_the_segment_task(tmp_path, source):
+    if source == "checkpoint":
+        payload = wrap_libreyolo_checkpoint(
+            _state_dict("n", "segment"), model_family="yolo26", size="n", task="segment",
+            nc=80, names=build_class_names(80), imgsz=640,
+        )
+        expected = payload["model"]
+        path = tmp_path / "LibreYOLO26n-seg.pt"
+    else:
+        payload = _official_layout(_state_dict("n", "segment"))
+        expected = convert_upstream(payload)
+        path = tmp_path / "yolo26n-seg-state.pt"
+    torch.save(payload, path)
+    model = LibreYOLO(str(path), device="cpu")
+    assert type(model) is LibreYOLO26
+    assert (model.size, model.task) == ("n", "segment")
+    assert model._is_segmentation
+    for key, value in model.model.state_dict().items():
+        assert torch.equal(value, expected[key])
+
+
+@pytest.mark.parametrize(("held", "asked"), [("segment", "detect"), ("detect", "segment")])
+def test_loading_a_checkpoint_into_the_other_task_names_the_task_it_holds(held, asked):
+    model = LibreYOLO26(None, size="n", task=asked, device="cpu")
+    with pytest.raises(RuntimeError, match=f"holds a {held} head"):
+        model._validate_loaded_state_dict_for_task(_state_dict("n", held))
+
+
+def test_missing_segment_weights_point_to_the_converter():
+    with pytest.raises(FileNotFoundError, match="convert_yolo26_weights.py"):
+        LibreYOLO26.get_download_url("LibreYOLO26n-seg.pt")
 
 
 # =============================================================================
@@ -611,8 +760,9 @@ def test_a_batch_holds_one_canvas_and_one_placement_per_image():
         a.apply(np.zeros((481, 640, 3), dtype=np.uint8))
 
 
-def _yolo_val_split(root, sizes):
-    """A YOLO-format val split: one flat gray image per size, each holding one class-0 box."""
+def _yolo_val_split(root, sizes, label: str = "0 0.5 0.5 0.5 0.5"):
+    """A YOLO-format val split: one flat gray image per size, each holding one class-0
+    object, by default the box of the image's central half."""
     import cv2
 
     images, labels = root / "images" / "val", root / "labels" / "val"
@@ -620,7 +770,7 @@ def _yolo_val_split(root, sizes):
     labels.mkdir(parents=True)
     for i, (height, width) in enumerate(sizes):
         cv2.imwrite(str(images / f"{i}.png"), np.full((height, width, 3), 30 + 40 * i, np.uint8))
-        (labels / f"{i}.txt").write_text("0 0.5 0.5 0.5 0.5\n")
+        (labels / f"{i}.txt").write_text(label + "\n")
     data = root / "data.yaml"
     data.write_text(f"path: {root.as_posix()}\nval: images/val\nnames:\n  0: thing\n")
     return data
@@ -666,3 +816,186 @@ def test_val_draws_each_batch_on_its_canvas_and_restores_through_it(tmp_path, mo
 def test_val_rect_must_be_a_bool(tmp_path):
     with pytest.raises(TypeError, match="rect"):
         _random_model().val(data=str(tmp_path / "data.yaml"), rect="no")
+
+
+# =============================================================================
+# Segmentation postprocessing: canvas masks, the mask rules, the letterbox restore
+# =============================================================================
+
+
+def _seg_output(boxes_scores, coefficients, protos):
+    """A decoded segmentation output: ``(1, 4 + nc + 32, A)`` predictions and ``(1, 32, Hp, Wp)`` prototypes."""
+    predictions = torch.cat((torch.as_tensor(boxes_scores, dtype=torch.float32).T, torch.as_tensor(coefficients, dtype=torch.float32).T))
+    return {"predictions": predictions[None], "protos": torch.as_tensor(protos, dtype=torch.float32)[None]}
+
+
+def _one_hot_protos(height: int = 8, width: int = 8) -> torch.Tensor:
+    """Prototype 0 is +1 on the left half and -1 on the right half; the others are 0."""
+    protos = torch.zeros(NUM_MASKS, height, width)
+    protos[0, :, : width // 2] = 1.0
+    protos[0, :, width // 2 :] = -1.0
+    return protos
+
+
+def test_canvas_mask_is_the_positive_upsampled_sum_inside_the_box():
+    protos = _one_hot_protos()  # canvas 32 x 32
+    coefficients = torch.zeros(2, NUM_MASKS)
+    coefficients[0, 0] = 1.0  # left half positive
+    coefficients[1, 0] = -1.0  # right half positive
+    boxes = torch.tensor([[2.0, 4.0, 30.0, 20.0], [0.0, 0.0, 32.0, 32.0]])
+    masks = canvas_masks(protos, coefficients, boxes)
+    assert masks.shape == (2, 32, 32) and masks.dtype == torch.uint8
+    expected = torch.zeros(2, 32, 32, dtype=torch.uint8)
+    expected[0, 4:20, 2:16] = 1  # left half, inside the box
+    expected[1, :, 16:] = 1
+    assert torch.equal(masks, expected)
+
+
+def test_canvas_masks_do_not_depend_on_the_chunk_size(monkeypatch):
+    import libreyolo.postprocess.yolo26 as post
+
+    generator = torch.Generator().manual_seed(0)
+    protos = torch.randn(NUM_MASKS, 16, 20, generator=generator)
+    coefficients = torch.randn(7, NUM_MASKS, generator=generator)
+    boxes = torch.tensor([[3.0, 5.0, 70.0, 60.0]]).repeat(7, 1)
+    whole = canvas_masks(protos, coefficients, boxes)
+    monkeypatch.setattr(post, "MASK_CHUNK_PIXELS", 1)
+    assert torch.equal(post.canvas_masks(protos, coefficients, boxes), whole)
+
+
+def test_restore_masks_cuts_the_drawn_span_and_resizes_it():
+    letterbox = Letterbox.fit(20, 40, 32)  # resized (16, 32) on the 32 x 32 canvas, pad (8, 0)
+    assert (letterbox.resized, letterbox.pad) == ((16, 32), (8, 0))
+    canvas = torch.zeros(1, 32, 32, dtype=torch.uint8)
+    canvas[0, 8:24, :16] = 1  # the left half of the drawn image
+    restored = letterbox.restore_masks(canvas)
+    assert restored.shape == (1, 20, 40) and restored.dtype == torch.float32
+    assert torch.equal(restored[0, :, :19] > 0.5, torch.ones(20, 19, dtype=torch.bool))
+    assert not (restored[0, :, 21:] > 0).any()
+    # A span already at the original size is returned unchanged.
+    same = Letterbox.fit(16, 32, 32)
+    assert torch.equal(same.restore_masks(canvas), canvas[:, 8:24].float())
+
+
+def test_predict_and_val_mask_rules_binarize_a_blended_edge_differently():
+    letterbox = Letterbox.fit(48, 48, 32)  # upsampled 1.5x: edges blend
+    canvas = torch.zeros(1, 32, 32, dtype=torch.uint8)
+    canvas[0, 4:20, 4:20] = 1
+    values = letterbox.restore_masks(canvas)
+    assert ((values > 0) & (values < 1)).any()
+    predict, val = PREDICT_MASKS.binarize(values), VAL_MASKS.binarize(values)
+    assert torch.equal(predict, values > 0.5) and torch.equal(val, values >= 1.0)
+    assert int(val.sum()) < int(predict.sum())
+
+
+@pytest.mark.parametrize("end2end", [False, True])
+def test_segment_postprocess_returns_masks_on_the_original_image(end2end):
+    protos = _one_hot_protos(16, 16)  # canvas 64 x 64
+    # anchor 0: class 0, left-half mask; anchor 1: class 1, right-half mask; anchor 2: below conf.
+    boxes_scores = [[0, 0, 64, 64, 0.9, 0.0], [32, 0, 64, 64, 0.0, 0.8], [0, 0, 8, 8, 0.1, 0.1]]
+    coefficients = torch.zeros(3, NUM_MASKS)
+    coefficients[0, 0], coefficients[1, 0] = 1.0, -1.0
+    letterbox = Letterbox.fit(32, 64, 64)  # resized (32, 64), pad (16, 0)
+    out = postprocess(
+        _seg_output(boxes_scores, coefficients, protos), conf_thres=0.25, iou_thres=0.5,
+        letterbox=letterbox, original_size=(64, 32), end2end=end2end,
+    )
+    assert out["num_detections"] == 2 and out["classes"].tolist() == [0, 1]
+    masks = out["masks"]
+    assert masks.shape == (2, 32, 64) and masks.dtype == torch.bool
+    assert masks[0, :, :32].all() and not masks[0, :, 32:].any()
+    assert masks[1, :, 32:].all() and not masks[1, :, :32].any()
+
+
+def test_predict_drops_detections_whose_mask_is_empty_and_val_keeps_them():
+    protos = _one_hot_protos(16, 16)
+    boxes_scores = [[0, 0, 64, 64, 0.9], [0, 0, 64, 63, 0.8]]  # IoU 0.984
+    coefficients = torch.zeros(2, NUM_MASKS)
+    coefficients[0, 0] = 1.0  # second detection: all-zero logits, no positive pixel
+    output = _seg_output(boxes_scores, coefficients, protos)
+    letterbox = Letterbox.fit(64, 64, 64)
+    kwargs = dict(conf_thres=0.25, iou_thres=0.99, letterbox=letterbox, original_size=(64, 64), multi_label=True)
+    assert postprocess(output, masks=PREDICT_MASKS, **kwargs)["num_detections"] == 1
+    kept = postprocess(output, masks=VAL_MASKS, **kwargs)
+    assert kept["num_detections"] == 2 and not kept["masks"][1].any()
+
+
+def test_segment_postprocess_without_detections_returns_empty_masks():
+    out = postprocess(
+        _seg_output([[0, 0, 8, 8, 0.1]], torch.zeros(1, NUM_MASKS), _one_hot_protos()),
+        conf_thres=0.25, letterbox=Letterbox.fit(30, 40, 32), original_size=(40, 30),
+    )
+    assert out["num_detections"] == 0 and out["masks"].shape == (0, 30, 40)
+
+
+def test_segment_predict_returns_boolean_masks_aligned_with_boxes():
+    torch.manual_seed(0)
+    model = _random_model(task="segment")
+    image = Image.fromarray((np.random.default_rng(0).random((150, 200, 3)) * 255).astype(np.uint8))
+    result = model.predict(image, conf=0.0, max_det=20)
+    assert len(result.boxes) > 0
+    assert result.masks is not None
+    assert result.masks.data.shape == (len(result.boxes), 150, 200)
+    assert result.masks.data.dtype == torch.bool
+    assert all(m.any() for m in result.masks.data)  # predict keeps only detections with a mask
+
+
+def test_detection_predict_has_no_masks():
+    model = _random_model()
+    image = Image.fromarray(np.zeros((64, 64, 3), dtype=np.uint8))
+    assert model.predict(image, conf=0.0, max_det=5).masks is None
+
+
+# =============================================================================
+# Segmentation validation
+# =============================================================================
+
+
+@pytest.mark.parametrize(("task", "validator"), [("detect", "YOLO26Validator"), ("segment", "YOLO26SegValidator")])
+def test_val_picks_the_validator_of_the_task(tmp_path, monkeypatch, task, validator):
+    import libreyolo.models.base.model as base
+
+    model = _random_model(task=task)
+    seen = {}
+
+    def stop(self, *args, **kwargs):
+        seen["validator"] = self.validator_class
+        raise RuntimeError("stop")
+
+    monkeypatch.setattr(base.BaseModel, "val", stop)
+    with pytest.raises(RuntimeError, match="stop"):
+        model.val(data=str(tmp_path / "data.yaml"))
+    assert seen["validator"].func.__name__ == validator
+
+
+def test_segment_val_scores_boxes_and_masks_on_the_official_batches(tmp_path, monkeypatch):
+    # The label is the polygon of the box the forward predicts; its mask fills that box.
+    square = "0 0.25 0.25 0.75 0.25 0.75 0.75 0.25 0.75"
+    data = _yolo_val_split(tmp_path / "data", [(480, 640), (315, 640), (640, 427), (500, 500)], label=square)
+    model = _random_model(nb_classes=1, task="segment")
+    rules = []
+
+    def forward(images):
+        batch, _, height, width = images.shape
+        coefficients = torch.zeros(batch, NUM_MASKS, 1)
+        coefficients[:, 0] = 1.0
+        protos = torch.zeros(batch, NUM_MASKS, height // 4, width // 4)
+        protos[:, 0] = 1.0  # positive everywhere: the mask is the box
+        predictions = torch.cat((_box_on_drawn_content(images), coefficients), dim=1)
+        return {"predictions": predictions, "protos": protos}
+
+    postprocess = model._postprocess
+
+    def recording(*args, **kwargs):
+        rules.append(kwargs.get("masks"))
+        return postprocess(*args, **kwargs)
+
+    monkeypatch.setattr(model, "_forward", forward)
+    monkeypatch.setattr(model, "_postprocess", recording)
+    metrics = model.val(
+        data=str(data), batch=2, workers=0, verbose=False, project=str(tmp_path / "runs"), name="val",
+    )
+    assert rules and all(rule is VAL_MASKS for rule in rules)
+    assert metrics["metrics/mAP50(B)"] > 0.99
+    assert metrics["metrics/mAP50(M)"] > 0.99
+    assert metrics["metrics/mAP50-95(M)"] > 0.8

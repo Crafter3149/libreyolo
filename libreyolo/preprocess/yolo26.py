@@ -117,6 +117,26 @@ class Letterbox:
         boxes[..., [1, 3]] = (boxes[..., [1, 3]] - top) / ratio_h
         return boxes
 
+    def restore_masks(self, masks):
+        """Map ``(N, H, W)`` masks from the canvas to float32 ``(N, h, w)`` on the original image.
+
+        The span the resized image covers is cut out of each mask and resized
+        bilinearly to the original size, as the official ``scale_masks`` does:
+        on CUDA without autograd by the ATen kernel it calls directly, else by
+        ``F.interpolate``. Values are fractions where the resize blends mask
+        and background; a span already at the original size is returned as is.
+        """
+        import torch
+        import torch.nn.functional as F
+
+        (top, left), (height, width) = self.pad, self.resized
+        span = masks[:, top : top + height, left : left + width].float()
+        if (height, width) == self.original or len(span) == 0:
+            return span.new_zeros((len(span), *self.original)) if len(span) == 0 else span
+        if span.is_cuda and not torch.is_grad_enabled():
+            return torch.ops.aten.upsample_bilinear2d(span[None], self.original, False)[0]
+        return F.interpolate(span[None], self.original, mode="bilinear")[0]
+
 
 def val_letterbox(height: int, width: int, imgsz: ImageSize, canvas: Optional[Tuple[int, int]] = None) -> Letterbox:
     """The official validator's placement of one image: each side resized to

@@ -206,9 +206,11 @@ class BaseTrainer(ABC):
 
     best_metric_key: str = "metrics/mAP50-95"
     artifact_model_families: Tuple[str, ...] = ()
-    # Validation during training of the detect task: the validator class
-    # (None: DetectionValidator) and its NMS IoU threshold.
+    # Validation during training of the detect and segment tasks: the
+    # validator class (None: DetectionValidator, SegmentationValidator) and
+    # the NMS IoU threshold.
     detection_validator_class: Optional[type] = None
+    segmentation_validator_class: Optional[type] = None
     validation_iou_thres: float = 0.65
     # Whether this family supports ``lora=True`` fine-tuning. Overridden to True
     # by trainers with LoRA-amenable (transformer/nn.Linear) backbones.
@@ -3274,7 +3276,7 @@ class BaseTrainer(ABC):
             try:
                 task = getattr(getattr(self, "wrapper_model", None), "task", "detect")
                 if task == "segment":
-                    validator_cls = SegmentationValidator
+                    validator_cls = self.segmentation_validator_class or SegmentationValidator
                 elif task == "obb":
                     validator_cls = OBBValidator
                 elif task == "point":

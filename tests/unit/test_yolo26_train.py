@@ -1,5 +1,6 @@
 """Unit tests for YOLO26 training: loss, assignment, branch weighting,
-optimizer, step schedule and the ``train()`` entry point.
+optimizer, step schedule and the ``train()`` entry point, for detection and
+segmentation.
 
 PR-gate safe: no weights, no network, CPU. Numerical parity with the official
 training code is ``weights/parity_yolo26_train.py``; these tests pin the
@@ -13,14 +14,19 @@ import pytest
 import torch
 from PIL import Image
 
-from libreyolo import LibreYOLO26
+from libreyolo import LibreYOLO, LibreYOLO26
 from libreyolo.models.yolo26.config import YOLO26Config
 from libreyolo.models.yolo26.loss import (
     ONE_TO_MANY,
     ONE_TO_ONE,
+    Assignment,
     GroundTruth,
+    MaskOverlap,
+    SegmentTruth,
     YOLO26Loss,
+    YOLO26SegLoss,
     assign,
+    instance_mask_loss,
     progressive_weights,
 )
 from libreyolo.models.yolo26.nn import STRIDES, LibreYOLO26Model
@@ -157,6 +163,127 @@ def test_the_one_to_one_branch_starts_as_a_copy_of_the_one_to_many_branch():
 
 
 # =============================================================================
+# Segmentation loss
+# =============================================================================
+
+MASK_SIDE = SIDE // 4  # prototype and mask side of the hand-built cases
+
+
+def test_instances_are_ordered_by_mask_area_and_an_overlap_belongs_to_the_smaller():
+    # Row 0: a small class-0 instance; row 1: padding; row 2: a class-1 instance covering the image.
+    targets = torch.tensor([[[0, 0.0, 0.0, 0.25, 0.25], [-1, 0, 0, 0, 0], [1, 0.0, 0.0, 1.0, 1.0]]])
+    masks = torch.zeros(1, 3, 4, 4, dtype=torch.uint8)
+    masks[0, 0, :2, :2] = 1
+    masks[0, 2] = 1
+    truth = SegmentTruth.from_targets(targets, masks, torch.tensor([16.0, 16.0]), num_classes=2)
+    assert truth.boxes.labels[0, :, 0].tolist() == [1, 0], "largest mask first"
+    assert truth.boxes.boxes[0].tolist() == [[0, 0, 16, 16], [0, 0, 4, 4]]
+    small, large = truth.masks[0, 1], truth.masks[0, 0]
+    assert small[:2, :2].all() and int(small.sum()) == 4
+    assert not large[:2, :2].any() and int(large.sum()) == 12
+    assert torch.equal(truth.semantic[0, 0], small.float()) and torch.equal(truth.semantic[0, 1], large.float())
+
+
+def _mask_case():
+    """One 32 px box in the top-left quadrant whose mask is the box itself;
+    prototype 0 is +1 on the mask and -1 elsewhere, prototype 1 is -1."""
+    gt = _ground_truth([(0, 0, 32, 32)], [0])
+    masks = torch.zeros(1, 1, MASK_SIDE, MASK_SIDE, dtype=torch.bool)
+    masks[0, 0, :8, :8] = True
+    protos = torch.zeros(1, 32, MASK_SIDE, MASK_SIDE)
+    protos[0, 0] = masks[0, 0].float() * 2 - 1
+    protos[0, 1] = -1
+    return gt, masks, protos
+
+
+def test_assignment_prefers_the_anchor_whose_mask_matches_the_instance():
+    gt, masks, protos = _mask_case()
+    anchors = _anchors()
+    good = 9  # P3 cell (1, 1), center (12, 12), inside the box
+    scores = torch.full((1, len(anchors), 2), 0.5)
+    pred_boxes = gt.boxes[:, :1].expand(1, len(anchors), 4).clone()
+    pred_boxes[0, good] = torch.tensor([2.0, 2.0, 34.0, 34.0])  # a worse box than every other anchor's
+    coefficients = torch.zeros(1, len(anchors), 32)
+    coefficients[0, :, 1] = 1  # every other anchor predicts an empty mask
+    coefficients[0, good] = torch.eye(32)[0]  # the good anchor predicts the instance's mask
+    overlap = MaskOverlap(coefficients, protos, 0.25, masks)
+    by_box = assign(ONE_TO_ONE, scores, pred_boxes, anchors, gt)
+    by_mask = assign(ONE_TO_ONE, scores, pred_boxes, anchors, gt, pair_overlap=overlap)
+    assert not by_box.foreground[0, good]
+    assert by_mask.foreground[0].nonzero().flatten().tolist() == [good]
+
+
+def test_the_mask_term_scores_the_instance_inside_the_target_box_only():
+    gt, masks, protos = _mask_case()
+    anchors = len(_anchors())
+    foreground = torch.zeros(1, anchors, dtype=torch.bool)
+    foreground[0, 0] = True
+    assignment = Assignment(foreground, torch.zeros(1, anchors, dtype=torch.long), gt.boxes.expand(1, anchors, 4), None)
+    input_hw = torch.tensor([float(SIDE), float(SIDE)])
+    right = torch.zeros(1, anchors, 32)
+    right[0, 0, 0] = 30
+    perfect = instance_mask_loss(assignment, right, protos, masks, input_hw)
+    assert perfect < 1e-6
+    assert instance_mask_loss(assignment, -right, protos, masks, input_hw) > 10
+    outside = protos.clone()
+    outside[0, 0, 8:, :] = 5  # wrong logits, all outside the target box
+    assert instance_mask_loss(assignment, right, outside, masks, input_hw) == perfect
+
+
+def _segment_batch():
+    targets = torch.tensor([[[1, 0.1, 0.1, 0.6, 0.7], [2, 0.5, 0.4, 0.9, 0.9]]])
+    masks = torch.zeros(1, 2, MASK_SIDE, MASK_SIDE, dtype=torch.uint8)
+    masks[0, 0, 2:11, 2:9] = 1
+    masks[0, 1, 7:14, 8:14] = 1
+    return targets, masks
+
+
+def test_the_one_to_one_mask_terms_train_only_its_own_coefficient_towers():
+    torch.manual_seed(0)
+    model = LibreYOLO26Model("n", nb_classes=3, task="segment").train()
+    targets, masks = _segment_batch()
+    images = torch.rand(1, 3, SIDE, SIDE)
+    head = model.head
+    result = YOLO26SegLoss()(model(images), targets, progressive_weights(0, 10), masks)
+    one = result["branches"]["one_to_one"]
+    assert one.assignment.foreground.any() and one.terms.seg > 0 and one.terms.sem > 0
+    (one.terms.seg + one.terms.sem).backward()
+    assert head.one_to_one_mask[0][-1].weight.grad.abs().sum() > 0
+    assert head.proto.cv3.conv.weight.grad is None and head.proto.semseg[-1].weight.grad is None
+    assert head.one_to_many_mask[0][-1].weight.grad is None
+
+    model.zero_grad(set_to_none=True)
+    many = YOLO26SegLoss()(model(images), targets, progressive_weights(0, 10), masks)["branches"]["one_to_many"]
+    (many.terms.seg + many.terms.sem).backward()
+    assert head.proto.cv3.conv.weight.grad.abs().sum() > 0 and head.proto.semseg[-1].weight.grad.abs().sum() > 0
+    assert head.one_to_one_mask[0][-1].weight.grad is None
+
+
+def test_an_image_without_instances_gives_zero_mask_terms_and_finite_gradients():
+    torch.manual_seed(0)
+    model = LibreYOLO26Model("n", nb_classes=3, task="segment").train()
+    empty = torch.full((1, 4, 5), -1.0)
+    masks = torch.zeros(1, 0, MASK_SIDE, MASK_SIDE, dtype=torch.uint8)
+    result = YOLO26SegLoss()(model(torch.rand(1, 3, SIDE, SIDE)), empty, progressive_weights(0, 10), masks)
+    for branch in result["branches"].values():
+        assert branch.terms.seg == 0 and branch.terms.sem == 0 and branch.terms.cls > 0
+    result["total_loss"].backward()
+    assert torch.isfinite(result["total_loss"])
+    assert model.head.proto.cv3.conv.weight.grad is not None  # kept in the graph, as zeros
+    assert set(YOLO26SegLoss.TERMS) <= result.keys()
+
+
+def test_segmentation_needs_masks_at_the_prototype_size():
+    model = LibreYOLO26Model("n", nb_classes=3, task="segment").train()
+    targets, masks = _segment_batch()
+    outputs = model(torch.rand(1, 3, SIDE, SIDE))
+    with pytest.raises(ValueError, match="instance masks"):
+        YOLO26SegLoss()(outputs, targets, progressive_weights(0, 10))
+    with pytest.raises(ValueError, match="instance masks"):
+        YOLO26SegLoss()(outputs, targets, progressive_weights(0, 10), masks[..., :8, :8])
+
+
+# =============================================================================
 # Optimizer
 # =============================================================================
 
@@ -175,8 +302,7 @@ def test_auto_picks_adamw_for_short_runs_and_musgd_for_long_runs():
 def test_musgd_orthogonalizes_convolutions_and_trains_class_towers_three_times_faster():
     model = LibreYOLO26Model("n", nb_classes=3)
     head = model.head
-    towers = torch.nn.ModuleList([head.one_to_many_cls, head.one_to_one_cls])
-    optimizer = build_optimizer(model, choose_optimizer("musgd", 0.01, 0.9, 3, 1), 5e-4, class_head=towers)
+    optimizer = build_optimizer(model, choose_optimizer("musgd", 0.01, 0.9, 3, 1), 5e-4)
     assert isinstance(optimizer, MuSGD)
     group_of = {id(p): g for g in optimizer.param_groups for p in g["params"]}
     stem = group_of[id(model.backbone.stem.conv.weight)]
@@ -189,6 +315,16 @@ def test_musgd_orthogonalizes_convolutions_and_trains_class_towers_three_times_f
     assert norm["kind"] == "norm" and norm["weight_decay"] == 0 and not norm["use_muon"]
     assert all(g["initial_lr"] == g["lr"] for g in optimizer.param_groups)
     assert len(group_of) == len(list(model.parameters()))
+
+
+def test_musgd_also_trains_the_semantic_tower_three_times_faster():
+    model = LibreYOLO26Model("n", nb_classes=3, task="segment")
+    optimizer = build_optimizer(model, choose_optimizer("musgd", 0.01, 0.9, 3, 1), 5e-4)
+    lr_of = {id(p): g["lr"] for g in optimizer.param_groups for p in g["params"]}
+    semantic, prototypes = model.head.proto.semseg, model.head.proto.cv3
+    assert all(lr_of[id(p)] == pytest.approx(0.03) for p in semantic.parameters())
+    assert all(lr_of[id(p)] == pytest.approx(0.01) for p in prototypes.parameters())
+    assert all(lr_of[id(p)] == pytest.approx(0.01) for p in model.head.one_to_one_mask.parameters())
 
 
 def test_adamw_decays_only_weights():
@@ -287,6 +423,44 @@ def test_train_writes_a_checkpoint_that_reloads_predicts_and_resumes(tmp_path):
     resumed = trained.train(resume=True, epochs=2, workers=0, device="cpu")
     assert len(resumed["epoch_losses"]) == 1
     assert torch.load(last, map_location="cpu", weights_only=False)["epoch"] == 1
+
+
+def _tiny_segment_dataset(root) -> str:
+    rng = np.random.default_rng(0)
+    for split in ("train", "val"):
+        (root / "images" / split).mkdir(parents=True)
+        (root / "labels" / split).mkdir(parents=True)
+        for i in range(4):
+            pixels = rng.integers(0, 255, (96, 128, 3), dtype=np.uint8)
+            Image.fromarray(pixels).save(root / "images" / split / f"{i}.jpg")
+            (root / "labels" / split / f"{i}.txt").write_text(
+                f"{i % 2} 0.3 0.3 0.7 0.3 0.7 0.7 0.3 0.7\n1 0.1 0.1 0.25 0.1 0.25 0.3\n"
+            )
+    data = root / "data.yaml"
+    data.write_text(f"path: {root.as_posix()}\ntrain: images/train\nval: images/val\nnames:\n  0: a\n  1: b\n")
+    return str(data)
+
+
+def test_train_segments_and_validates_with_the_official_batches(tmp_path, monkeypatch):
+    from libreyolo.models.yolo26.validator import YOLO26SegValidator
+
+    runs = []
+    setup = YOLO26SegValidator._setup_dataloader
+    monkeypatch.setattr(YOLO26SegValidator, "_setup_dataloader", lambda self: runs.append(self) or setup(self))
+    torch.manual_seed(0)
+    run = {"project": str(tmp_path / "runs"), "name": "seg", "workers": 0, "device": "cpu"}
+    results = LibreYOLO26(size="n", task="segment", device="cpu").train(
+        data=_tiny_segment_dataset(tmp_path / "data"), epochs=1, batch=2, imgsz=64, exist_ok=True, **run
+    )
+    assert np.isfinite(results["epoch_losses"][0])
+    assert set(YOLO26SegLoss.TERMS) <= set(results["epoch_loss_items"][0])
+    assert runs, "training validated with YOLO26SegValidator"
+    last = tmp_path / "runs" / "seg" / "weights" / "last.pt"
+    checkpoint = torch.load(last, map_location="cpu", weights_only=False)
+    trained = LibreYOLO(str(last), device="cpu")
+    assert trained.task == "segment" and checkpoint["task"] == "segment"
+    trained.model.load_state_dict(checkpoint["model"], strict=True)
+    trained.predict(Image.new("RGB", (128, 96)), conf=0.0)
 
 
 @pytest.mark.parametrize(("clip", "expected"), [(0.0, -1.0), (0.5, -0.5)])

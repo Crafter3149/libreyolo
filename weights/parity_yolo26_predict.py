@@ -11,7 +11,9 @@ The network, on fixed canvases:
    memory layout it picks there) and its single-factor variants (unfused,
    contiguous layout) on the predict canvases of a ``reference-predict``
    bundle and on the validator's rect canvases, on CPU and CUDA, and stores
-   their raw outputs with the BatchNorm count, layout and CPU thread count.
+   their raw outputs (boxes and class logits; for a segmentation model also
+   the mask coefficients and the prototypes) with the BatchNorm count,
+   layout and CPU thread count.
    ``compare-raw`` runs LibreYOLO26 fused and unfused on the same tensors:
    fused must equal the official network bit for bit, unfused the official
    unfused contiguous one, and each negative row (one factor changed) must
@@ -31,7 +33,11 @@ predict(), on real images:
    decile, and runs the official ``predict()`` twice per image: with its
    defaults (one-to-many branch and NMS) and with ``nms=False`` (one-to-one
    branch). It stores the input canvas, the detections, the head branch that
-   ran and the predictor settings.
+   ran and the predictor settings; for a segmentation model also each
+   detection's mask on the original image, as the official ``Results`` draws
+   it there (``scale_masks`` above one half, or ``Masks.crops`` for the
+   box-local masks it returns past a pixel budget), its mask on the canvas
+   (``Masks.data``) and which of the two mask paths the predictor took.
 
        python weights/parity_yolo26_predict.py reference-predict --official yolo26n.pt --coco coco --out ref-n.pt
 
@@ -39,9 +45,27 @@ predict(), on real images:
    with ``end2end=True`` on the same files and reports, per image and in
    total: the canvas shape and pixel difference, the detection count, the
    classes, the largest box difference (original-image pixels, matched
-   detections) and the largest score difference. An image over target is
-   rerun on the official canvas, which isolates preprocessing from the
-   network and postprocessing.
+   detections) and the largest score difference; for segmentation, per
+   matched detection, the mask IoU and the count of differing pixels on the
+   original image. An image over target is rerun on the official canvas,
+   which isolates preprocessing from the network and postprocessing, and
+   once more on that canvas scaled to 0-1 on the device as the official
+   predictor scales it (``div_(255)`` there; on CUDA that multiplies by the
+   rounded reciprocal); an image whose masks differ is compared again on the
+   canvas, which isolates the mask drawn there from its resize to the
+   original image.
+   ``--negative nearest`` upsamples the prototypes by nearest neighbour
+   instead of bilinearly, so the masks must then differ.
+
+   Two single factors for CUDA, where the official ``YOLO(...).predict()``
+   differs from LibreYOLO26 in two ways: it fuses Conv+BatchNorm on the CPU
+   and then moves the network to the device (``--fuse-on cpu``; LibreYOLO26
+   fuses on the device), and it scales the uint8 canvas to 0-1 on the device
+   (``--scale-on device``; on CUDA a multiplication by the rounded
+   reciprocal of 255, LibreYOLO26 divides on the CPU). A third: its input is
+   a contiguous tensor, LibreYOLO26's the channels-last strided view of the
+   HWC canvas (``--layout contiguous``), which on CUDA carries the
+   channels-last layout through the convolutions.
 
        python weights/parity_yolo26_predict.py compare-predict --bundle ref-n.pt --weights LibreYOLO26n.pt --threads 8 --json n.json
 
@@ -57,14 +81,18 @@ val(), COCO val2017 (``--data`` is a dataset yaml whose ``path`` holds
    JSON, its own metrics, the BatchNorm count and layout of the network
    that ran, and each batch's canvas and image files (``batches.json``).
 4. ``libre-val`` runs ``LibreYOLO26.val()`` with its defaults (``--rect
-   false`` for the square canvas) and writes the same files.
+   false`` for the square canvas) and writes the same files; ``--fuse-on
+   cpu`` and ``--scale-on device`` are the official CUDA single factors of
+   ``compare-predict`` (its batches are contiguous already).
    ``compare-batches`` compares two ``batches.json``: the canvas of every
    batch, the images each batch holds and their order. An image at another
    position counts as equal only when it swapped with one of the same aspect
    ratio (the official sort is not stable).
 5. ``score`` scores any number of predictions JSON files with one
    pycocotools call each against the same annotations, so the evaluator is
-   not a difference.
+   not a difference; ``--iou-type segm`` scores their masks. A segmentation
+   run writes the boxes to ``predictions.json`` and, on the LibreYOLO side,
+   the masks to ``predictions_masks.json``; the official file holds both.
 
 TF32 is disabled on both sides. Defaults run predict on CPU, val on CUDA.
 """
@@ -118,6 +146,38 @@ def _to_uint8(x: torch.Tensor) -> torch.Tensor:
     return (x[0].float() * 255).round().clamp(0, 255).to(torch.uint8).cpu()
 
 
+def _pack(masks: torch.Tensor) -> dict:
+    """``(N, H, W)`` bool masks as packed bits."""
+    import numpy as np
+
+    masks = torch.as_tensor(masks).bool().cpu()
+    return {"shape": tuple(masks.shape), "bits": np.packbits(masks.numpy().reshape(-1))}
+
+
+def _unpack(packed: dict) -> torch.Tensor:
+    import numpy as np
+
+    n = int(np.prod(packed["shape"]))
+    return torch.from_numpy(np.unpackbits(packed["bits"])[:n].reshape(packed["shape"]).astype(bool))
+
+
+def _official_masks(result) -> dict:
+    """The masks of an official segmentation ``Results`` on the original image, as
+    its ``plot()`` draws them, and on the canvas (``Masks.data``)."""
+    from ultralytics.utils import ops
+
+    masks = result.masks
+    h, w = result.orig_shape
+    local = hasattr(masks, "local")
+    if local:  # box-local masks, resized inside their boxes
+        original = torch.zeros((len(masks), h, w), dtype=torch.bool)
+        for i, ((x1, y1, x2, y2), m) in enumerate(masks.crops((h, w))):
+            original[i, y1:y2, x1:x2] = torch.as_tensor(m).bool().cpu()
+    else:
+        original = ops.scale_masks(masks.data[None].float(), (h, w))[0] > 0.5
+    return {"local": local, "original": _pack(original), "canvas": _pack(masks.data)}
+
+
 # =============================================================================
 # predict(): reference (official package)
 # =============================================================================
@@ -157,6 +217,10 @@ def reference_predict(
             else:
                 rows[i]["canvas_end2end_equal"] = bool(torch.equal(rows[i]["canvas"], _to_uint8(seen["x"])))
             rows[i][mode] = {**_detections(r.boxes.xyxy, r.boxes.conf, r.boxes.cls), "head_end2end": seen["end2end"]}
+            if r.masks is not None:
+                rows[i][mode]["masks"] = _official_masks(r)
+            elif model.task == "segment":
+                rows[i][mode]["masks"] = None  # no detection
         for h in hooks:
             h.remove()
     bundle = {
@@ -164,6 +228,7 @@ def reference_predict(
         "seed": seed,
         "device": device,
         "settings": settings,
+        "task": model.task,
         "rows": rows,
         "versions": {"torch": str(torch.__version__), "ultralytics": str(ultralytics.__version__)},
     }
@@ -208,6 +273,7 @@ def _match(ref: dict, ours: dict) -> dict:
             continue
         j = order[0]
         used.add(j)
+        out.setdefault("pairs", []).append((i, j))
         out["box"] = max(out["box"], float((ref["xyxy"][i].double() - ours["xyxy"][j].double()).abs().max()))
         out["score"] = max(out["score"], abs(float(ref["conf"][i]) - float(ours["conf"][j])))
     out["unmatched"] += n_ours - len(used)
@@ -221,11 +287,74 @@ def _on_target(m: dict) -> bool:
         and m["unmatched"] == 0
         and m["box"] <= _BOX_TOL
         and m["score"] <= _SCORE_TOL
+        and m.get("mask_pixels", 0) == 0
     )
 
 
+def _mask_diff(theirs: torch.Tensor, ours: torch.Tensor, pairs: list) -> dict:
+    """Differing pixels and IoU of the masks of matched detections ``(i, j)``."""
+    out = {"mask_pixels": 0, "mask_iou_min": 1.0, "masks_differing": 0}
+    if theirs.shape[1:] != ours.shape[1:]:
+        return {"mask_pixels": -1, "mask_iou_min": 0.0, "masks_differing": len(pairs)}
+    for i, j in pairs:
+        a, b = theirs[i], ours[j]
+        diff = int((a ^ b).sum())
+        union = int((a | b).sum())
+        out["mask_pixels"] = max(out["mask_pixels"], diff)
+        out["masks_differing"] += diff > 0
+        out["mask_iou_min"] = min(out["mask_iou_min"], (int((a & b).sum()) / union) if union else 1.0)
+    return out
+
+
+def _break_mask_upsampling() -> None:
+    """Negative check: every bilinear resize becomes nearest neighbour. The
+    network upsamples by nearest neighbour already, so only the masks change."""
+    import torch.nn.functional as F
+
+    interpolate = F.interpolate
+
+    def nearest(x, size=None, scale_factor=None, mode="nearest", align_corners=None, **kwargs):
+        return interpolate(x, size, scale_factor, mode="nearest")
+
+    F.interpolate = nearest
+
+
+def _official_cuda_factors(model, fuse_on: str, scale_on: str, layout: str) -> None:
+    """Single factors: make ``model`` fold BatchNorm on the CPU before moving the
+    network to its device, scale its input to 0-1 on the device, or make its
+    input contiguous, as the official ``YOLO(...).predict()`` and ``val()`` do."""
+    if fuse_on == "cpu":
+        import copy
+
+        from libreyolo.models.yolo26.nn import fused_network
+
+        on_cpu = fused_network(copy.deepcopy(model.model).cpu()).to(model.device, memory_format=torch.contiguous_format)
+        model.inference_network = lambda: on_cpu
+    if scale_on == "cpu" and layout == "as-drawn":
+        return
+    forward = model._forward
+
+    def official_input(x):
+        if scale_on == "device":  # the exact uint8 values, scaled where the official code scales them
+            x = (x * 255).round().div_(255)
+        if layout == "contiguous":
+            x = x.contiguous()
+        return forward(x)
+
+    model._forward = official_input
+
+
 def compare_predict(
-    bundle_path: str, weights: str, device: str, json_out: str | None, threads: int | None, fuse: bool
+    bundle_path: str,
+    weights: str,
+    device: str,
+    json_out: str | None,
+    threads: int | None,
+    fuse: bool,
+    negative: str | None = None,
+    fuse_on: str = "device",
+    scale_on: str = "cpu",
+    layout: str = "as-drawn",
 ) -> int:
     from _conversion_utils import add_repo_root_to_path
 
@@ -240,6 +369,12 @@ def compare_predict(
     bundle = torch.load(bundle_path, map_location="cpu", weights_only=False)
     model = LibreYOLO(weights, device=device)
     model.fuse = fuse
+    segment = bundle.get("task") == "segment"
+    if segment and model.task != "segment":
+        raise SystemExit(f"{bundle_path} holds segmentation results; {weights} is a {model.task} model")
+    if negative == "nearest":
+        _break_mask_upsampling()
+    _official_cuda_factors(model, fuse_on, scale_on, layout)
     seen: dict = {}
     forward = model._forward
 
@@ -252,7 +387,15 @@ def compare_predict(
     def run(mode: str, source) -> dict:
         model.end2end = mode == "end2end"
         r = model.predict(source)
-        return _detections(r.boxes.xyxy, r.boxes.conf, r.boxes.cls)
+        out = _detections(r.boxes.xyxy, r.boxes.conf, r.boxes.cls)
+        if segment:
+            h, w = r.orig_shape
+            out["masks"] = torch.zeros((0, h, w), dtype=torch.bool) if r.masks is None else r.masks.data.bool().cpu()
+        return out
+
+    def ref_masks(entry: dict, key: str, shape) -> torch.Tensor:
+        masks = entry.get("masks")
+        return torch.zeros((0, *shape), dtype=torch.bool) if masks is None else _unpack(masks[key])
 
     report = {"settings_ref": bundle["settings"], "rows": []}
     for ref in bundle["rows"]:
@@ -268,6 +411,24 @@ def compare_predict(
                 int((canvas.int() - ref["canvas"].int()).abs().max()) if same_shape else None
             )
             m["head_end2end_ref"] = ref[mode]["head_end2end"]
+            if segment:
+                theirs = ref_masks(ref[mode], "original", tuple(ref["orig_hw"]))
+                m.update(_mask_diff(theirs, ours["masks"], m.get("pairs", [])))
+                m["mask_path_ref"] = "local" if (ref[mode].get("masks") or {}).get("local") else "dense"
+                if m["mask_pixels"] and same_shape:
+                    # Single factor: the masks on the canvas, before their resize to the original image.
+                    settings = bundle["settings"][mode]
+                    from libreyolo.postprocess.yolo26 import postprocess
+
+                    with torch.no_grad():
+                        x = ref["canvas"].float().div(255).unsqueeze(0).to(model.device)
+                        det = postprocess(
+                            model._forward(x), settings["conf"], settings["iou"], end2end=model.end2end
+                        )
+                    m["on_canvas"] = _mask_diff(
+                        ref_masks(ref[mode], "canvas", tuple(ref["canvas"].shape[1:])), det["masks"], m.get("pairs", [])
+                    )
+            m.pop("pairs", None)
             if not _on_target(m) and same_shape:
                 # Single-factor rerun: our network and postprocess on the official canvas.
                 from libreyolo.preprocess.yolo26 import Letterbox
@@ -275,12 +436,22 @@ def compare_predict(
                 settings = bundle["settings"][mode]
                 h, w = ref["orig_hw"]
                 letterbox = Letterbox.fit(h, w, model._get_input_size(), stride=32)
-                with torch.no_grad():
-                    x = ref["canvas"].float().div(255).unsqueeze(0).to(model.device)
-                    det = model._postprocess(
-                        model._forward(x), settings["conf"], settings["iou"], (w, h), ratio=letterbox
-                    )
-                m["on_official_canvas"] = _match(ref[mode], _detections(det["boxes"], det["scores"], det["classes"]))
+                # The canvas scaled to 0-1 as LibreYOLO does (on the CPU), and as the
+                # official predictor does (uint8 on the device, then div_(255) there).
+                inputs = {
+                    "on_official_canvas": ref["canvas"].float().div(255).unsqueeze(0).to(model.device),
+                    "on_official_input": ref["canvas"].to(model.device).float().div_(255).unsqueeze(0),
+                }
+                for name, x in inputs.items():
+                    with torch.no_grad():
+                        det = model._postprocess(
+                            model._forward(x), settings["conf"], settings["iou"], (w, h), ratio=letterbox
+                        )
+                    rerun = _match(ref[mode], _detections(det["boxes"], det["scores"], det["classes"]))
+                    if segment:
+                        rerun.update(_mask_diff(theirs, det["masks"], rerun.get("pairs", [])))
+                    rerun.pop("pairs", None)
+                    m[name] = rerun
             row[mode] = m
         report["rows"].append(row)
 
@@ -307,6 +478,16 @@ def compare_predict(
         for f, m in over:
             print(f"    over target [{mode}] {f}: {json.dumps(m)}")
         ok &= not over
+    if segment:
+        print("| mode | images | masks | images with all masks equal | masks differing | max differing px | min mask IoU | images on the official box-local path |")
+        print("|---|---|---|---|---|---|---|---|")
+        for mode in _MODES:
+            ms = [r[mode] for r in report["rows"]]
+            print(
+                f"| {mode} | {len(ms)} | {sum(m['n_ours'] for m in ms)} | {sum(m['mask_pixels'] == 0 for m in ms)} | "
+                f"{sum(m['masks_differing'] for m in ms)} | {max(m['mask_pixels'] for m in ms)} | "
+                f"{min(m['mask_iou_min'] for m in ms):.6f} | {sum(m['mask_path_ref'] == 'local' for m in ms)} |"
+            )
     print("PREDICT PARITY OK" if ok else "PREDICT PARITY: images over target listed above")
     if json_out:
         Path(json_out).write_text(json.dumps(report, indent=1, default=str))
@@ -328,7 +509,15 @@ def _network_record(module: torch.nn.Module) -> dict:
     }
 
 
-def reference_val(official: str, data: str, out_dir: str, rect: bool | None, batch: int | None) -> None:
+def reference_val(
+    official: str,
+    data: str,
+    out_dir: str,
+    rect: bool | None,
+    batch: int | None,
+    eval_json: bool = True,
+    workers: int = 2,
+) -> None:
     import os
     import shutil
 
@@ -336,7 +525,11 @@ def reference_val(official: str, data: str, out_dir: str, rect: bool | None, bat
     from ultralytics import YOLO
 
     _fp32_only()
-    kwargs = {"data": data, "save_json": True, "plots": False, "device": 0, "workers": 2}
+    out = Path(out_dir)
+    kwargs = {
+        "data": data, "save_json": True, "plots": False, "device": 0, "workers": workers,
+        "project": str(out), "name": "run", "exist_ok": True,
+    }
     if rect is not None:
         kwargs["rect"] = rect
     if batch is not None:
@@ -357,6 +550,10 @@ def reference_val(official: str, data: str, out_dir: str, rect: bool | None, bat
             return b
 
         validator.preprocess = recording
+        if not eval_json:
+            # Keep the validator's own scorer and the saved predictions.json, skip its
+            # faster-coco-eval pass over that file (score it with ``score`` instead).
+            validator.eval_json = lambda stats: stats
 
     # The validator fuses this module in place; the hook sees the network that runs.
     model.model.register_forward_pre_hook(lambda mod, a: networks.append(_network_record(mod)) if not networks else None)
@@ -365,10 +562,15 @@ def reference_val(official: str, data: str, out_dir: str, rect: bool | None, bat
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     shutil.copy(Path(metrics.save_dir) / "predictions.json", out / "predictions.json")
+    own = {"mAP50-95": float(metrics.box.map), "mAP50": float(metrics.box.map50)}
+    if hasattr(metrics, "seg"):  # segmentation: the mask metrics too
+        own.update({"mask mAP50-95": float(metrics.seg.map), "mask mAP50": float(metrics.seg.map50)})
     summary = {
         "settings": {**kwargs, **used},
         "network": networks[0],
-        "own_metrics": {"mAP50-95": float(metrics.box.map), "mAP50": float(metrics.box.map50)},
+        "own_metrics": own,
+        # The numbers val() prints: faster-coco-eval on predictions.json when it is installed.
+        "results_dict": {k: float(v) for k, v in metrics.results_dict.items()},
     }
     (out / "summary.json").write_text(json.dumps(summary, indent=1))
     (out / "batches.json").write_text(json.dumps(batches))
@@ -411,10 +613,20 @@ def _raw_inputs(bundle_path: str) -> list:
     return inputs
 
 
-def _flat_raw(levels) -> tuple:
-    """LibreYOLO per-level ``(B, 4 + nc, H, W)`` maps as official ``(B, 4, A)`` boxes and ``(B, nc, A)`` logits."""
-    flat = torch.cat([level.flatten(2) for level in levels], dim=2)
-    return flat[:, :4], flat[:, 4:]
+# Raw outputs compared, official names. Segmentation adds the per-anchor mask
+# coefficients and the prototypes.
+_RAW_KEYS = ("boxes", "scores", "mask_coefficient", "proto")
+
+
+def _flat_raw(out: dict, nc: int) -> dict:
+    """LibreYOLO raw outputs under the official names: ``(B, 4, A)`` boxes,
+    ``(B, nc, A)`` logits and, for segmentation, ``(B, 32, A)`` mask
+    coefficients and the ``(B, 32, H / 4, W / 4)`` prototypes."""
+    flat = torch.cat([level.flatten(2) for level in out["raw_outputs"]], dim=2)
+    raw = {"boxes": flat[:, :4], "scores": flat[:, 4 : 4 + nc]}
+    if "protos" in out:
+        raw.update(mask_coefficient=flat[:, 4 + nc :], proto=out["protos"])
+    return raw
 
 
 def reference_raw(official: str, bundle_path: str, devices: list[str], out: str) -> None:
@@ -451,7 +663,7 @@ def reference_raw(official: str, bundle_path: str, devices: list[str], out: str)
                         _, preds = net(x)
                     # A fused head keeps only the branch it runs; an unfused one keeps both.
                     raw = preds if "boxes" in preds else preds["one2one" if end2end else "one2many"]
-                    outputs.append({"boxes": raw["boxes"].cpu(), "scores": raw["scores"].cpu()})
+                    outputs.append({k: raw[k].cpu() for k in _RAW_KEYS if k in raw})
                 # On CPU the official loader sets torch's thread count (select_device),
                 # and CPU convolutions round differently per thread count.
                 runs[(device, branch, variant)] = {
@@ -485,15 +697,18 @@ def _raw_rows(device: str, run: dict, default_threads: int) -> list:
 
 
 def _libre_raw(model, inputs: list, wanted: list, device: str, fuse: bool, threads: int) -> list:
-    """LibreYOLO26 flat raw outputs for the inputs whose ``wanted`` entry is not None."""
+    """LibreYOLO26 raw outputs (:func:`_flat_raw`) for the inputs whose ``wanted`` entry is not None."""
     model.fuse = fuse
     previous = torch.get_num_threads()
     torch.set_num_threads(threads)
     outs = []
     with torch.no_grad():
         for item, theirs in zip(inputs, wanted):
-            raw = None if theirs is None else model._forward(item["x"].to(device).float() / 255)["raw_outputs"]
-            outs.append(None if raw is None else tuple(t.cpu() for t in _flat_raw(raw)))
+            if theirs is None:
+                outs.append(None)
+                continue
+            raw = _flat_raw(model._forward(item["x"].to(device).float() / 255), model.nb_classes)
+            outs.append({k: v.cpu() for k, v in raw.items()})
     torch.set_num_threads(previous)
     return outs
 
@@ -510,8 +725,11 @@ def compare_raw(ref_path: str, weights: str) -> int:
     default_threads = torch.get_num_threads()
     ok = True
     print(f"reference {ref['official']} (torch {ref['torch']}), here torch {torch.__version__}, default threads {default_threads}")
-    print("| device | branch | LibreYOLO26 | threads | official run | inputs | max abs boxes | max abs logits | expected | result |")
-    print("|---|---|---|---|---|---|---|---|---|---|")
+    print(
+        "| device | branch | LibreYOLO26 | threads | official run | inputs | max abs boxes | max abs logits "
+        "| max abs mask coefficients | max abs prototypes | expected | result |"
+    )
+    print("|---|---|---|---|---|---|---|---|---|---|---|---|")
     for device in devices:
         model = LibreYOLO(weights, device=device)
         for branch in _MODES:
@@ -525,20 +743,42 @@ def compare_raw(ref_path: str, weights: str) -> int:
                     )
                 theirs = ref["runs"][(device, branch, variant)]["outputs"]
                 pairs = [(o, t) for o, t in zip(ours[(setting, threads)], theirs) if t is not None]
-                box = max(float((o[0] - t["boxes"]).abs().max()) for o, t in pairs)
-                logit = max(float((o[1] - t["scores"]).abs().max()) for o, t in pairs)
-                passed = (box == 0 and logit == 0) == (expected == "equal")
+                # Every raw output the official network returns, under the same name and shape.
+                diff = {}
+                for key in _RAW_KEYS:
+                    present = [(key in o, key in t) for o, t in pairs]
+                    if not any(a or b for a, b in present):
+                        continue
+                    if not all(a and b for a, b in present):
+                        diff[key] = float("inf")  # one side lacks the output
+                        continue
+                    diff[key] = max(
+                        float((o[key] - t[key]).abs().max()) if o[key].shape == t[key].shape else float("inf")
+                        for o, t in pairs
+                    )
+                passed = all(v == 0 for v in diff.values()) == (expected == "equal")
                 ok &= passed
+                cells = " | ".join(f"{diff[k]:.3g}" if k in diff else "-" for k in _RAW_KEYS)
                 print(
-                    f"| {device} | {branch} | {setting} | {threads} | {variant} | {len(pairs)} | {box:.3g} | "
-                    f"{logit:.3g} | {expected} | {'ok' if passed else 'FAIL'} |"
+                    f"| {device} | {branch} | {setting} | {threads} | {variant} | {len(pairs)} | {cells} | "
+                    f"{expected} | {'ok' if passed else 'FAIL'} |"
                 )
         del model
     print("RAW PARITY OK" if ok else "RAW PARITY: rows marked FAIL")
     return 0 if ok else 1
 
 
-def libre_val(weights: str, data: str, out_dir: str, end2end: bool, batch: int | None, rect: bool) -> None:
+def libre_val(
+    weights: str,
+    data: str,
+    out_dir: str,
+    end2end: bool,
+    batch: int | None,
+    rect: bool,
+    fuse_on: str = "device",
+    scale_on: str = "cpu",
+    workers: int = 2,
+) -> None:
     import shutil
 
     from _conversion_utils import add_repo_root_to_path
@@ -550,6 +790,7 @@ def libre_val(weights: str, data: str, out_dir: str, end2end: bool, batch: int |
     _fp32_only()
     model = LibreYOLO(weights, device="cuda" if torch.cuda.is_available() else "cpu")
     model.end2end = end2end
+    _official_cuda_factors(model, fuse_on, scale_on, "as-drawn")
     batches: list = []
     networks: list = []
     postprocess = YOLO26Validator._postprocess_predictions
@@ -569,20 +810,31 @@ def libre_val(weights: str, data: str, out_dir: str, end2end: bool, batch: int |
 
     YOLO26Validator._postprocess_predictions = recording
     out = Path(out_dir)
-    kwargs = {"data": data, "save_json": True, "plots": False, "workers": 2, "project": str(out), "name": "run", "exist_ok": True, "rect": rect}
+    kwargs = {"data": data, "save_json": True, "plots": False, "workers": workers, "project": str(out), "name": "run", "exist_ok": True, "rect": rect}
     if batch is not None:
         kwargs["batch"] = batch
     metrics = model.val(**kwargs)
     run = out / "run"
-    shutil.copy(run / "predictions.json", out / "predictions.json")
+    if model.task == "segment":  # boxes and masks in separate files
+        shutil.copy(run / "predictions_bbox.json", out / "predictions.json")
+        shutil.copy(run / "predictions_masks.json", out / "predictions_masks.json")
+    else:
+        shutil.copy(run / "predictions.json", out / "predictions.json")
     import yaml
 
     config = yaml.safe_load((run / "config.yaml").read_text())
     names = ("batch_size", "imgsz", "conf_thres", "iou_thres", "max_det", "half", "device")
     summary = {
-        "settings": {**kwargs, "end2end": end2end, "fuse": model.fuse, **{k: config.get(k) for k in names}},
+        "settings": {
+            **kwargs, "end2end": end2end, "fuse": model.fuse, "fuse_on": fuse_on, "scale_on": scale_on,
+            **{k: config.get(k) for k in names},
+        },
         "network": networks[0],
-        "own_metrics": {k: float(v) for k, v in metrics.items() if k in ("metrics/mAP50-95", "metrics/mAP50")},
+        "own_metrics": {
+            k: float(v)
+            for k, v in metrics.items()
+            if k in ("metrics/mAP50-95", "metrics/mAP50", "metrics/mAP50-95(B)", "metrics/mAP50(B)", "metrics/mAP50-95(M)", "metrics/mAP50(M)")
+        },
     }
     (out / "summary.json").write_text(json.dumps(summary, indent=1))
     (out / "batches.json").write_text(json.dumps(batches))
@@ -615,7 +867,7 @@ def compare_batches(ref_path: str, ours_path: str, annotations: str) -> int:
     return 0 if ok else 1
 
 
-def score(annotations: str, predictions: list[str]) -> None:
+def score(annotations: str, predictions: list[str], iou_type: str = "bbox") -> None:
     import contextlib
     import io
 
@@ -625,7 +877,7 @@ def score(annotations: str, predictions: list[str]) -> None:
     with contextlib.redirect_stdout(io.StringIO()):
         gt = COCO(annotations)
     cat_ids = sorted(gt.getCatIds())
-    print("| predictions | detections | mAP50-95 | mAP50 |")
+    print(f"| predictions | detections | {iou_type} mAP50-95 | {iou_type} mAP50 |")
     print("|---|---|---|---|")
     for path in predictions:
         dets = json.loads(Path(path).read_text())
@@ -633,7 +885,7 @@ def score(annotations: str, predictions: list[str]) -> None:
             for d in dets:  # 0-based class indices -> COCO category ids
                 d["category_id"] = cat_ids[d["category_id"]]
         with contextlib.redirect_stdout(io.StringIO()):
-            ev = COCOeval(gt, gt.loadRes(dets), "bbox")
+            ev = COCOeval(gt, gt.loadRes(dets), iou_type)
             ev.evaluate()
             ev.accumulate()
             ev.summarize()
@@ -662,12 +914,18 @@ def main() -> int:
     p.add_argument("--json", dest="json_out")
     p.add_argument("--threads", type=int, default=None, help="torch CPU threads (the official CPU predictor: min(8, cpus - 1))")
     p.add_argument("--fuse", type=_bool, default=True)
+    p.add_argument("--negative", choices=("nearest",), default=None, help="break one mask factor on purpose")
+    p.add_argument("--fuse-on", choices=("device", "cpu"), default="device", help="single factor: where BatchNorm is folded")
+    p.add_argument("--scale-on", choices=("cpu", "device"), default="cpu", help="single factor: where the canvas is scaled to 0-1")
+    p.add_argument("--layout", choices=("as-drawn", "contiguous"), default="as-drawn", help="single factor: input memory layout")
     p = steps.add_parser("reference-val", help="(ref) official val() with save_json")
     p.add_argument("--official", required=True)
     p.add_argument("--data", required=True)
     p.add_argument("--out", required=True)
     p.add_argument("--rect", type=_bool, default=None)
     p.add_argument("--batch", type=int, default=None)
+    p.add_argument("--eval-json", type=_bool, default=True, help="false: skip the official faster-coco-eval pass over predictions.json")
+    p.add_argument("--workers", type=int, default=2)
     p = steps.add_parser("reference-raw", help="(ref) official fused raw outputs on fixed canvases")
     p.add_argument("--official", required=True)
     p.add_argument("--bundle", required=True, help="a reference-predict bundle (its canvases and files)")
@@ -683,30 +941,39 @@ def main() -> int:
     p.add_argument("--end2end", type=_bool, default=False)
     p.add_argument("--batch", type=int, default=None)
     p.add_argument("--rect", type=_bool, default=True)
+    p.add_argument("--fuse-on", choices=("device", "cpu"), default="device", help="single factor: where BatchNorm is folded")
+    p.add_argument("--scale-on", choices=("cpu", "device"), default="cpu", help="single factor: where the canvas is scaled to 0-1")
+    p.add_argument("--workers", type=int, default=2)
     p = steps.add_parser("compare-batches", help="per-batch canvases and image order of two val runs")
     p.add_argument("--ref", required=True, help="batches.json of the reference run")
     p.add_argument("--ours", required=True, help="batches.json of the LibreYOLO26 run")
     p.add_argument("--annotations", required=True)
     p = steps.add_parser("score", help="score predictions JSON files with one pycocotools call each")
     p.add_argument("--annotations", required=True)
+    p.add_argument("--iou-type", choices=("bbox", "segm"), default="bbox")
     p.add_argument("predictions", nargs="+")
     args = parser.parse_args()
     if args.step == "reference-predict":
         reference_predict(args.official, args.coco, args.n, args.seed, args.device, args.out, args.rect)
     elif args.step == "compare-predict":
-        return compare_predict(args.bundle, args.weights, args.device, args.json_out, args.threads, args.fuse)
+        return compare_predict(
+            args.bundle, args.weights, args.device, args.json_out, args.threads, args.fuse, args.negative,
+            args.fuse_on, args.scale_on, args.layout,
+        )
     elif args.step == "reference-val":
-        reference_val(args.official, args.data, args.out, args.rect, args.batch)
+        reference_val(args.official, args.data, args.out, args.rect, args.batch, args.eval_json, args.workers)
     elif args.step == "reference-raw":
         reference_raw(args.official, args.bundle, args.devices, args.out)
     elif args.step == "compare-raw":
         return compare_raw(args.ref, args.weights)
     elif args.step == "libre-val":
-        libre_val(args.weights, args.data, args.out, args.end2end, args.batch, args.rect)
+        libre_val(
+            args.weights, args.data, args.out, args.end2end, args.batch, args.rect, args.fuse_on, args.scale_on, args.workers
+        )
     elif args.step == "compare-batches":
         return compare_batches(args.ref, args.ours, args.annotations)
     else:
-        score(args.annotations, args.predictions)
+        score(args.annotations, args.predictions, args.iou_type)
     return 0
 
 

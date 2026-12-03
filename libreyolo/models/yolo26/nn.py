@@ -1,13 +1,18 @@
-"""YOLO26 detection network: size table, building blocks, two-branch head.
+"""YOLO26 network: size table, building blocks, two-branch head per task.
 
 The layer graph, the widths, depths and kernels of every size, the attention
 head counts and the parameter layout follow the official YOLO26 detection
-models (``yolo26{n,s,m,l,x}.pt``), read from their model definition, module
-tree and state dicts so that the official checkpoints load by renaming keys
-alone (:mod:`.convert`). The forward code is LibreYOLO code written against
-that layout. The convolution block is the YOLO9 :class:`~..yolo9.nn.Conv`
-(convolution, batch norm with eps 1e-3, SiLU), whose parameter names and
-normalization constants match the official ones.
+and segmentation models (``yolo26{n,s,m,l,x}.pt``, ``yolo26{n,s,m,l,x}-seg.pt``),
+read from their model definition, module tree and state dicts so that the
+official checkpoints load by renaming keys alone (:mod:`.convert`). The
+forward code is LibreYOLO code written against that layout. The convolution
+block is the YOLO9 :class:`~..yolo9.nn.Conv` (convolution, batch norm with
+eps 1e-3, SiLU), whose parameter names and normalization constants match the
+official ones.
+
+The tasks share the backbone, the neck and the box and class towers; the
+segmentation head adds, per branch, a mask-coefficient tower and, once, the
+prototype module (:data:`HEADS`).
 """
 
 from __future__ import annotations
@@ -16,7 +21,7 @@ import copy
 import math
 import platform
 from dataclasses import dataclass
-from typing import Dict, List, Literal, Sequence, Tuple
+from typing import Dict, List, Literal, Optional, Sequence, Tuple
 
 import torch
 import torch.nn as nn
@@ -68,6 +73,8 @@ YOLO26_SIZES: Dict[str, YOLO26Size] = {
 
 STRIDES = (8, 16, 32)
 HEAD_DIM = 64  # channels per attention head
+NUM_MASKS = 32  # mask coefficients per anchor, prototypes per image
+PROTO_BASE = 256  # base width of the prototype module, scaled per size
 
 
 # =============================================================================
@@ -294,8 +301,51 @@ def _class_towers(in_channels: Sequence[int], width: int, num_classes: int) -> n
     )
 
 
+def _mask_towers(in_channels: Sequence[int], num_masks: int) -> nn.ModuleList:
+    width = max(in_channels[0] // 4, num_masks)
+    return nn.ModuleList(
+        nn.Sequential(Conv(ch, width, 3), Conv(width, width, 3), nn.Conv2d(width, num_masks, 1))
+        for ch in in_channels
+    )
+
+
+class Proto26(nn.Module):
+    """Mask prototypes at a quarter of the input size, from all three levels.
+
+    The P4 and P5 maps are projected to the P3 width by 1x1 convolutions,
+    upsampled to P3 by nearest neighbour and added to it. The sum passes a
+    3x3 convolution to ``hidden`` channels, a 3x3 convolution, a 2x transposed
+    convolution, a 3x3 convolution and a 1x1 convolution to ``num_masks``
+    prototypes. While training, a second tower reads the same sum and emits
+    per-class semantic logits at the P3 resolution for an auxiliary loss
+    (:mod:`.loss`); inference does not run it.
+    """
+
+    def __init__(self, in_channels: Sequence[int], hidden: int, num_masks: int, num_classes: int):
+        super().__init__()
+        p3 = in_channels[0]
+        # Declared in the official order, so parameters iterate as theirs do.
+        self.cv1 = Conv(hidden, hidden, 3)
+        self.upsample = nn.ConvTranspose2d(hidden, hidden, 2, 2, 0, bias=True)
+        self.cv2 = Conv(hidden, hidden, 3)
+        self.cv3 = Conv(hidden, num_masks, 1)
+        self.feat_refine = nn.ModuleList(Conv(ch, p3, 1) for ch in in_channels[1:])
+        self.feat_fuse = Conv(p3, hidden, 3)
+        self.semseg = nn.Sequential(Conv(p3, hidden, 3), Conv(hidden, hidden, 3), nn.Conv2d(hidden, num_classes, 1))
+
+    def forward(self, features: Sequence[Tensor]) -> Tuple[Tensor, Optional[Tensor]]:
+        """``(prototypes, semantic)``: ``(B, num_masks, 4 H3, 4 W3)`` prototypes and,
+        in training mode only, ``(B, nc, H3, W3)`` semantic logits (else ``None``)."""
+        fused = features[0]
+        for level, refine in enumerate(self.feat_refine, start=1):
+            # A constant scale factor, as the official module uses.
+            fused = fused + F.interpolate(refine(features[level]), scale_factor=2**level, mode="nearest")
+        protos = self.cv3(self.cv2(self.upsample(self.cv1(self.feat_fuse(fused)))))
+        return protos, self.semseg(fused) if self.training else None
+
+
 class YOLO26Head(nn.Module):
-    """Anchor-free head with a one-to-many and a one-to-one branch.
+    """Anchor-free detection head with a one-to-many and a one-to-one branch.
 
     Each branch has, per pyramid level, a box tower emitting the four
     left/top/right/bottom distances from the cell center (in stride units, no
@@ -305,13 +355,18 @@ class YOLO26Head(nn.Module):
     one-to-one branch, reduced by top-K selection instead
     (:mod:`libreyolo.postprocess.yolo26`).
 
-    Forward contract:
+    Forward contract (``E`` extra channels per anchor: 0 here, the mask
+    coefficients in :class:`YOLO26SegHead`):
         * training: ``{"one_to_many": raw, "one_to_one": raw}``, each a list of
-          per-level ``(B, 4 + nc, H, W)`` maps; the one-to-one branch reads
+          per-level ``(B, 4 + nc + E, H, W)`` maps; the one-to-one branch reads
           detached features.
-        * eval: ``(decoded, raw)`` of the selected branch, ``decoded`` being
-          ``(B, 4 + nc, A)`` xyxy boxes in input pixels and sigmoid scores.
+        * eval: ``{"predictions": decoded, "raw_outputs": raw}`` of the
+          selected branch, ``decoded`` being ``(B, 4 + nc + E, A)``: xyxy boxes
+          in input pixels, sigmoid scores, then the extra channels as emitted.
     """
+
+    # Channels per anchor after the class logits.
+    extra_channels = 0
 
     def __init__(self, in_channels: Sequence[int], num_classes: int):
         super().__init__()
@@ -330,13 +385,21 @@ class YOLO26Head(nn.Module):
         self.one_to_one_box = copy.deepcopy(self.one_to_many_box)
         self.one_to_one_cls = copy.deepcopy(self.one_to_many_cls)
 
-    @staticmethod
-    def branch(features: Sequence[Tensor], box: nn.ModuleList, cls: nn.ModuleList) -> List[Tensor]:
-        return [torch.cat((b(f), c(f)), dim=1) for f, b, c in zip(features, box, cls)]
+    def towers(self, one_to_one: bool) -> Tuple[nn.ModuleList, ...]:
+        """The per-level towers of one branch, in output channel order."""
+        if one_to_one:
+            return self.one_to_one_box, self.one_to_one_cls
+        return self.one_to_many_box, self.one_to_many_cls
 
     @staticmethod
-    def decode(raw: Sequence[Tensor]) -> Tensor:
-        """``(B, 4 + nc, A)``: xyxy boxes in input pixels, then sigmoid scores.
+    def branch(features: Sequence[Tensor], towers: Sequence[nn.ModuleList]) -> List[Tensor]:
+        return [
+            torch.cat([level[i](f) for level in towers], dim=1) for i, f in enumerate(features)
+        ]
+
+    def decode(self, raw: Sequence[Tensor]) -> Tensor:
+        """``(B, 4 + nc + E, A)``: xyxy boxes in input pixels, sigmoid scores,
+        then the extra channels unchanged.
 
         The cell grid is computed from each level's map, so a traced graph
         takes the device, dtype and size of the input it runs on.
@@ -349,50 +412,100 @@ class YOLO26Head(nn.Module):
         center = torch.cat(centers, dim=1)
         stride = torch.cat(strides, dim=1)
         flat = torch.cat([level.flatten(2) for level in raw], dim=2)
-        left_top, right_bottom, logits = flat.split((2, 2, flat.shape[1] - 4), dim=1)
+        left_top, right_bottom, logits, *rest = flat.split(
+            [s for s in (2, 2, self.num_classes, self.extra_channels) if s], dim=1
+        )
         boxes = torch.cat((center - left_top, center + right_bottom), dim=1) * stride
-        return torch.cat((boxes, logits.sigmoid()), dim=1)
+        return torch.cat((boxes, logits.sigmoid(), *rest), dim=1)
 
-    def forward(self, features: Sequence[Tensor], end2end: bool = False):
+    def forward(self, features: Sequence[Tensor], end2end: bool = False) -> Dict:
         if self.training:
             return {
-                "one_to_many": self.branch(features, self.one_to_many_box, self.one_to_many_cls),
-                "one_to_one": self.branch(
-                    [f.detach() for f in features], self.one_to_one_box, self.one_to_one_cls
-                ),
+                "one_to_many": self.branch(features, self.towers(False)),
+                "one_to_one": self.branch([f.detach() for f in features], self.towers(True)),
             }
-        if end2end:
-            raw = self.branch(features, self.one_to_one_box, self.one_to_one_cls)
-        else:
-            raw = self.branch(features, self.one_to_many_box, self.one_to_many_cls)
-        return self.decode(raw), raw
+        raw = self.branch(features, self.towers(end2end))
+        return {"predictions": self.decode(raw), "raw_outputs": raw}
+
+    def export_outputs(self, out: Dict) -> Tensor:
+        """What an exported graph returns: the predictions tensor."""
+        return out["predictions"]
+
+
+class YOLO26SegHead(YOLO26Head):
+    """:class:`YOLO26Head` plus instance masks.
+
+    Each branch gains, per level, a mask tower emitting ``NUM_MASKS``
+    coefficients per anchor after the class logits, and one
+    :class:`Proto26` emits the prototypes those coefficients weight into a
+    mask. The output dicts gain ``"protos"``: ``(B, NUM_MASKS, H / 4, W / 4)``
+    for an ``H x W`` input; in training also ``"semantic"``, the
+    ``(B, nc, H / 8, W / 8)`` auxiliary logits. As in the official head, the
+    prototypes enter the one-to-one loss detached (:mod:`.loss`).
+    """
+
+    extra_channels = NUM_MASKS
+
+    def __init__(self, in_channels: Sequence[int], num_classes: int, proto_width: int):
+        super().__init__(in_channels, num_classes)
+        self.proto = Proto26(in_channels, proto_width, NUM_MASKS, num_classes)
+        self.one_to_many_mask = _mask_towers(in_channels, NUM_MASKS)
+        self.one_to_one_mask = copy.deepcopy(self.one_to_many_mask)
+
+    def towers(self, one_to_one: bool) -> Tuple[nn.ModuleList, ...]:
+        return (*super().towers(one_to_one), self.one_to_one_mask if one_to_one else self.one_to_many_mask)
+
+    def forward(self, features: Sequence[Tensor], end2end: bool = False) -> Dict:
+        out = super().forward(features, end2end)
+        out["protos"], semantic = self.proto(features)
+        if semantic is not None:
+            out["semantic"] = semantic
+        return out
+
+    def export_outputs(self, out: Dict) -> Tuple[Tensor, Tensor]:
+        """What an exported graph returns: the predictions and the prototypes."""
+        return out["predictions"], out["protos"]
+
+
+def _detect_head(in_channels: Sequence[int], num_classes: int, size: YOLO26Size) -> YOLO26Head:
+    return YOLO26Head(in_channels, num_classes)
+
+
+def _segment_head(in_channels: Sequence[int], num_classes: int, size: YOLO26Size) -> YOLO26SegHead:
+    return YOLO26SegHead(in_channels, num_classes, size.channels(PROTO_BASE))
+
+
+# The head of each task; the backbone and neck are shared.
+HEADS = {"detect": _detect_head, "segment": _segment_head}
 
 
 class LibreYOLO26Model(nn.Module):
-    """YOLO26 backbone, neck and two-branch head for one size of the table."""
+    """YOLO26 backbone, neck and the two-branch head of one task, for one size of the table."""
 
-    def __init__(self, size: str = "n", nb_classes: int = 80):
+    def __init__(self, size: str = "n", nb_classes: int = 80, task: str = "detect"):
         super().__init__()
         if size not in YOLO26_SIZES:
             raise ValueError(f"Invalid size: {size}. Must be one of: {list(YOLO26_SIZES)}")
+        if task not in HEADS:
+            raise ValueError(f"Invalid task: {task}. Must be one of: {list(HEADS)}")
         self.size = size
         self.nc = nb_classes
+        self.task = task
         spec = YOLO26_SIZES[size]
         self.backbone = Backbone26(spec)
         self.neck = Neck26(spec)
-        self.head = YOLO26Head(self.neck.out_channels, nb_classes)
+        self.head = HEADS[task](self.neck.out_channels, nb_classes, spec)
 
     def forward(self, x: Tensor, end2end: bool = False):
-        """Training: the head's raw branch dict. Eval: ``{"predictions", "raw_outputs"}``
-        of the one-to-many branch, or of the one-to-one branch with ``end2end``;
-        the predictions tensor alone when ``head.export`` is set."""
+        """Training: the head's raw dict. Eval: the head's output dict
+        (``"predictions"``, ``"raw_outputs"``, and ``"protos"`` for
+        segmentation) of the one-to-many branch, or of the one-to-one branch
+        with ``end2end``; with ``head.export`` set, :meth:`YOLO26Head.export_outputs`
+        of it."""
         out = self.head(self.neck(*self.backbone(x)), end2end=end2end)
-        if self.training:
-            return out
-        predictions, raw = out
-        if self.head.export:
-            return predictions
-        return {"predictions": predictions, "raw_outputs": raw}
+        if not self.training and self.head.export:
+            return self.head.export_outputs(out)
+        return out
 
 
 # =============================================================================
@@ -426,7 +539,7 @@ def fused_network(model: LibreYOLO26Model) -> LibreYOLO26Model:
     """
     device = next(model.parameters()).device
     with torch.device(device):
-        fused = LibreYOLO26Model(size=model.size, nb_classes=model.nc)
+        fused = LibreYOLO26Model(size=model.size, nb_classes=model.nc, task=model.task)
     fused.load_state_dict(model.state_dict())
     fused.head.export = model.head.export
     fused.eval()
@@ -442,9 +555,13 @@ def fused_network(model: LibreYOLO26Model) -> LibreYOLO26Model:
 
 
 __all__ = [
+    "HEADS",
+    "NUM_MASKS",
     "YOLO26_SIZES",
     "YOLO26Size",
     "YOLO26Head",
+    "YOLO26SegHead",
+    "Proto26",
     "LibreYOLO26Model",
     "fused_network",
     "official_memory_format",

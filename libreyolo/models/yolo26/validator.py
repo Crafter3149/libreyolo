@@ -1,4 +1,4 @@
-"""YOLO26 validation on the official validator's batches.
+"""YOLO26 validation on the official validator's batches, for either task.
 
 The official YOLO26 validator does not put every image on one square canvas:
 it sorts the images by aspect ratio and gives each batch the smallest
@@ -7,6 +7,9 @@ stride-aligned rectangle its images fit in, plus half a stride
 forms the same batches before the first image is read, draws every image on
 its batch's canvas, and maps every detection back through the
 :class:`~libreyolo.preprocess.yolo26.Letterbox` its image was drawn with.
+:class:`YOLO26SegValidator` adds the official validator's masks
+(:data:`~libreyolo.postprocess.yolo26.VAL_MASKS`), scored as COCO ``segm``
+next to the boxes; :data:`VALIDATORS` holds the validator of each task.
 """
 
 from __future__ import annotations
@@ -17,8 +20,9 @@ from typing import Any, Dict, List, Sequence, Tuple
 import torch
 from torch.utils.data import DataLoader, Subset
 
+from ...postprocess.yolo26 import VAL_MASKS
 from ...preprocess.yolo26 import ValBatch, val_batches
-from ...validation.detection_validator import DetectionValidator
+from ...validation.detection_validator import DetectionValidator, SegmentationValidator
 from .nn import STRIDES
 
 
@@ -54,7 +58,10 @@ class YOLO26Validator(DetectionValidator):
 
     Attributes:
         batches: The batches of the current run, in run order.
+        postprocess_options: Extra keyword arguments of the model's postprocess.
     """
+
+    postprocess_options: Dict[str, Any] = {}
 
     def __init__(self, model, config=None, *, rect: bool = True, **kwargs) -> None:
         super().__init__(model, config, **kwargs)
@@ -109,18 +116,42 @@ class YOLO26Validator(DetectionValidator):
                 max_det=self._postprocess_max_det(),
                 ratio=letterbox,
                 multi_label=True,
+                **self.postprocess_options,
             )
             detections.append(self._detection(result))
         return detections
 
     def _detection(self, result: Dict) -> Dict[str, torch.Tensor]:
+        """Boxes, scores and classes on the validator's device; masks stay where
+        the postprocess left them (CPU), which is where the scorer encodes them."""
         if result["num_detections"] == 0:
-            return {
+            detection = {
                 "boxes": torch.zeros((0, 4), dtype=torch.float32, device=self.device),
                 "scores": torch.zeros(0, dtype=torch.float32, device=self.device),
                 "classes": torch.zeros(0, dtype=torch.int64, device=self.device),
             }
-        return {key: result[key].to(self.device) for key in ("boxes", "scores", "classes")}
+        else:
+            detection = {key: result[key].to(self.device) for key in ("boxes", "scores", "classes")}
+        if "masks" in result:
+            detection["masks"] = result["masks"]
+        return detection
 
 
-__all__ = ["BatchCanvasDataset", "YOLO26Validator"]
+class YOLO26SegValidator(YOLO26Validator, SegmentationValidator):
+    """Segmentation validation with the official YOLO26 validator's batches and masks.
+
+    Every detection keeps its mask (none is dropped for being empty), and a
+    mask on the original image holds the pixels whose resized canvas value
+    reaches 1, as the official validator's cast to uint8 keeps them
+    (:data:`~libreyolo.postprocess.yolo26.VAL_MASKS`). Boxes and masks are
+    scored by COCO ``bbox`` and ``segm`` evaluation.
+    """
+
+    postprocess_options = {"masks": VAL_MASKS}
+
+
+# The validator of each task.
+VALIDATORS = {"detect": YOLO26Validator, "segment": YOLO26SegValidator}
+
+
+__all__ = ["BatchCanvasDataset", "VALIDATORS", "YOLO26SegValidator", "YOLO26Validator"]
