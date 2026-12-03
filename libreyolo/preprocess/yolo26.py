@@ -1,7 +1,9 @@
-"""YOLO26 input preprocessing: the letterbox the official YOLO26 models run with.
+"""YOLO26 input preprocessing: what the official YOLO26 models run with.
 
-Two rules set it apart from the shared helper in :mod:`.letterbox`, and each
-moves YOLO26 detections measurably (``weights/parity_yolo26_predict.py``):
+Classification models take a center crop (:class:`CenterCrop`). Detection
+and segmentation models take a letterbox. Two rules set it apart from the
+shared helper in :mod:`.letterbox`, and each moves YOLO26 detections
+measurably (``weights/parity_yolo26_predict.py``):
 
 * the resized sides are rounded, not truncated: to the nearest pixel for
   prediction, up (``math.ceil``, capped at the input size) for validation,
@@ -220,6 +222,32 @@ def val_batches(
     return tuple(batches)
 
 
+@dataclass(frozen=True)
+class CenterCrop:
+    """The input of an official YOLO26 classification model, for prediction and validation alike.
+
+    The shorter side is resized to the input size by Pillow's bilinear
+    filter, which averages the source pixels it covers when it shrinks. The
+    central square of that size is cut out and its pixels become RGB 0-1.
+    The official transform ends in a normalization by ``norm_mean`` and
+    ``norm_std``, which leave those values as they are.
+
+    The attributes are the classification eval settings LibreYOLO's shared
+    code reads from a model and builds the transform from
+    (``BaseModel._get_eval_transform``): prediction, validation, training,
+    export metadata and the exported backends all go through them.
+    ``crop_pct`` is the input size over the resized shorter side.
+    """
+
+    crop_pct: float = 1.0
+    interpolation: str = "bilinear"
+    norm_mean: Tuple[float, float, float] = (0.0, 0.0, 0.0)
+    norm_std: Tuple[float, float, float] = (1.0, 1.0, 1.0)
+
+
+CLASSIFY_INPUT = CenterCrop()
+
+
 def _to_chw(canvas: np.ndarray) -> np.ndarray:
     return (np.ascontiguousarray(canvas, dtype=np.float32) / 255.0).transpose(2, 0, 1)
 
@@ -255,6 +283,8 @@ def preprocess_image(
 
 
 __all__ = [
+    "CLASSIFY_INPUT",
+    "CenterCrop",
     "Letterbox",
     "PAD_VALUE",
     "ValBatch",

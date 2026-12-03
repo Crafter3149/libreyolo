@@ -25,21 +25,235 @@ The network, on fixed tensors:
        python weights/parity_yolo26_classify.py reference-raw --official yolo26n-cls.pt --coco coco --out raw-n.pt
        python weights/parity_yolo26_classify.py compare-raw --ref raw-n.pt --weights LibreYOLO26n-cls.pt
 
-TF32 is disabled on both sides.
+predict(), on real images:
+
+1. (ref) ``reference-predict`` picks the repository sample image plus COCO
+   val2017 images by fixed seeds (the 101 images of the detection evidence
+   first, then further seeds up to ``--n``) and runs the official
+   ``predict()`` at its defaults on each. It stores the network input as
+   uint8, whether that input equals the uint8 pixels divided by 255 on the
+   CPU, the probability vector and the predictor settings.
+
+       python weights/parity_yolo26_classify.py reference-predict --official yolo26n-cls.pt --coco coco --out ref-n.pt
+
+2. ``compare-predict`` runs ``LibreYOLO26.predict()`` on the same files and
+   reports per image and in total: the input pixel difference, whether the
+   float input is the official one, the top-1 class, the five top classes in
+   order and the largest probability difference. An image over target is
+   rerun on the official input, which isolates preprocessing from the
+   network, and on a cv2-decoded image, which isolates the decoder.
+   ``--negative bicubic`` resizes with another filter, so the inputs and the
+   probabilities must then differ.
+
+   Single factors for CUDA, where the official ``predict()`` differs from
+   LibreYOLO26 in two ways: it fuses Conv+BatchNorm on the CPU and then moves
+   the network to the device (``--fuse-on cpu``), and it scales the uint8
+   input to 0-1 on the device (``--scale-on device``).
+
+       python weights/parity_yolo26_classify.py compare-predict --bundle ref-n.pt --weights LibreYOLO26n-cls.pt --threads 8
+
+   ``--threads`` sets torch's CPU thread count to the official predictor's.
+
+TF32 is disabled on both sides. Defaults run predict on CPU.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from pathlib import Path
 
 import torch
 
-from parity_yolo26_predict import _fp32_only, _network_record, _select_images
+from parity_yolo26_predict import _fp32_only, _network_record, _official_cuda_factors, _select_images, _to_uint8
 
 _RAW_KEYS = ("probs", "logits")
 _BATCH = 16
+# Images of the detection evidence: the sample plus 100 by seed 0.
+_DETECTION_EVIDENCE_IMAGES = 100
+_PROB_TOL = 1e-6
+
+
+def _predict_images(coco: Path, n: int, seed: int) -> list[Path]:
+    """``n`` distinct images: those of the detection evidence at ``seed``, then
+    the picks of the following seeds, in order."""
+    files: list[Path] = []
+    while len(files) < n:
+        for file in _select_images(coco, _DETECTION_EVIDENCE_IMAGES, seed):
+            if file not in files and len(files) < n:
+                files.append(file)
+        seed += 1
+    return files
+
+
+# =============================================================================
+# predict(): reference (official package)
+# =============================================================================
+
+
+def reference_predict(official: str, coco: Path, n: int, seed: int, device: str, out: str) -> None:
+    import ultralytics
+    from ultralytics import YOLO
+
+    _fp32_only()
+    files = _predict_images(coco, n, seed)
+    model = YOLO(official)
+    model.predict(str(files[0]), device=device, verbose=False)  # builds the predictor
+    predictor = model.predictor
+    net = predictor.model.model
+    seen: dict = {}
+    hook = net.register_forward_pre_hook(lambda mod, a: seen.__setitem__("x", a[0].detach()))
+    settings = {
+        **{k: getattr(predictor.args, k, None) for k in ("imgsz", "half", "batch", "augment")},
+        "transforms": [str(t) for t in predictor.transforms.transforms],
+        "network": _network_record(net),
+        "threads": torch.get_num_threads(),
+    }
+    rows = []
+    for f in files:
+        r = model.predict(str(f), device=device, verbose=False)[0]
+        pixels = _to_uint8(seen["x"])
+        rows.append(
+            {
+                "file": str(f),
+                "orig_hw": tuple(r.orig_shape),
+                "input": pixels,
+                "input_is_cpu_division": bool(torch.equal(seen["x"][0].cpu(), pixels.float().div(255))),
+                "probs": r.probs.data.float().cpu(),
+                "top1": int(r.probs.top1),
+                "top5": [int(i) for i in r.probs.top5],
+            }
+        )
+    hook.remove()
+    bundle = {
+        "official": Path(official).name,
+        "seed": seed,
+        "device": device,
+        "settings": settings,
+        "names": {int(i): str(name) for i, name in model.names.items()},
+        "rows": rows,
+        "versions": {"torch": str(torch.__version__), "ultralytics": str(ultralytics.__version__)},
+    }
+    torch.save(bundle, out)
+    print(f"Wrote {out}: {len(rows)} images, settings {settings}")
+
+
+# =============================================================================
+# predict(): compare (LibreYOLO)
+# =============================================================================
+
+
+def _probs_row(ref: dict, probs: torch.Tensor) -> dict:
+    probs = probs.float().cpu()
+    top5 = probs.argsort(descending=True)[:5].tolist()
+    return {
+        "top1_ref": ref["top1"],
+        "top1_ours": int(probs.argmax()),
+        "top5_equal": top5 == ref["top5"],
+        "probs_max_abs": float((probs.double() - ref["probs"].double()).abs().max()),
+    }
+
+
+def _on_target(m: dict) -> bool:
+    return m["top1_ref"] == m["top1_ours"] and m["top5_equal"] and m["probs_max_abs"] <= _PROB_TOL
+
+
+def compare_predict(
+    bundle_path: str,
+    weights: str,
+    device: str,
+    json_out: str | None,
+    threads: int | None,
+    fuse: bool,
+    negative: str | None = None,
+    fuse_on: str = "device",
+    scale_on: str = "cpu",
+) -> int:
+    import cv2
+
+    from _conversion_utils import add_repo_root_to_path
+
+    add_repo_root_to_path()
+    from libreyolo import LibreYOLO
+
+    _fp32_only()
+    if threads is not None:
+        # CPU convolutions round differently per thread count; the official
+        # CPU predictor runs with the count its select_device sets.
+        torch.set_num_threads(threads)
+    bundle = torch.load(bundle_path, map_location="cpu", weights_only=False)
+    model = LibreYOLO(weights, device=device)
+    model.fuse = fuse
+    if negative == "bicubic":
+        model.interpolation = "bicubic"
+    _official_cuda_factors(model, fuse_on, scale_on, "as-drawn")
+    seen: dict = {}
+    forward = model._forward
+
+    def recording_forward(x):
+        seen["x"] = x.detach()
+        return forward(x)
+
+    model._forward = recording_forward
+
+    report = {"settings_ref": bundle["settings"], "rows": []}
+    names_equal = sum(model.names[i] == bundle["names"][i] for i in bundle["names"])
+    for ref in bundle["rows"]:
+        r = model.predict(ref["file"])
+        x = seen["x"][0].cpu()
+        pixels = _to_uint8(seen["x"])
+        same_shape = pixels.shape == ref["input"].shape
+        m = _probs_row(ref, r.probs.data)
+        m.update(
+            file=Path(ref["file"]).name,
+            input_ref=list(ref["input"].shape),
+            input_ours=list(pixels.shape),
+            pixel_max_diff=int((pixels.int() - ref["input"].int()).abs().max()) if same_shape else None,
+            # Our float input against the official uint8 pixels divided by 255 on the CPU.
+            input_is_cpu_division=bool(same_shape and torch.equal(x, ref["input"].float().div(255))),
+            input_is_cpu_division_ref=ref["input_is_cpu_division"],
+        )
+        if not _on_target(m):
+            # Single factors: our network on the official input, scaled on the CPU
+            # and on the device; our whole predict() on a cv2-decoded image.
+            inputs = {
+                "on_official_pixels": ref["input"].float().div(255).unsqueeze(0).to(model.device),
+                "on_official_input": ref["input"].to(model.device).float().div_(255).unsqueeze(0),
+            }
+            for name, tensor in inputs.items():
+                with torch.no_grad():
+                    m[name] = _probs_row(ref, model._postprocess(forward(tensor), 0.25, 0.5, None, ratio=None)["probs"])
+            m["on_cv2_decode"] = _probs_row(ref, model.predict(cv2.imread(ref["file"]), color_format="bgr").probs.data)
+        report["rows"].append(m)
+
+    rows = report["rows"]
+    over = [m for m in rows if not _on_target(m)]
+    pixel = [m["pixel_max_diff"] for m in rows if m["pixel_max_diff"] is not None]
+    worst = max(rows, key=lambda m: (m["top1_ref"] != m["top1_ours"], not m["top5_equal"], m["probs_max_abs"]))
+    print(f"reference settings: {json.dumps(bundle['settings'], default=str)}")
+    print(
+        f"reference versions: {bundle['versions']}; reference device {bundle['device']}; torch here {torch.__version__}; "
+        f"device {device}; threads {torch.get_num_threads()}; fuse {model.fuse}; class names equal {names_equal}/{len(bundle['names'])}"
+    )
+    print(
+        "| images | input shape equal | max pixel diff | float input identical | official input is uint8 / 255 on the CPU "
+        "| top-1 equal | top-5 equal | over target | max abs probability | worst image |"
+    )
+    print("|---|---|---|---|---|---|---|---|---|---|")
+    print(
+        f"| {len(rows)} | {sum(m['input_ref'] == m['input_ours'] for m in rows)} | {max(pixel) if pixel else '-'} | "
+        f"{sum(m['input_is_cpu_division'] for m in rows)} | {sum(m['input_is_cpu_division_ref'] for m in rows)} | "
+        f"{sum(m['top1_ref'] == m['top1_ours'] for m in rows)} | {sum(m['top5_equal'] for m in rows)} | {len(over)} | "
+        f"{max(m['probs_max_abs'] for m in rows):.3g} | {worst['file']} ({worst['probs_max_abs']:.3g}) |"
+    )
+    for m in over:
+        print(f"    over target {m['file']}: {json.dumps(m)}")
+    ok = not over
+    print("PREDICT PARITY OK" if ok else "PREDICT PARITY: images over target listed above")
+    if json_out:
+        Path(json_out).write_text(json.dumps(report, indent=1, default=str))
+    return 0 if ok else 1
 
 
 # =============================================================================
@@ -253,6 +467,10 @@ def compare_raw(ref_path: str, weights: str) -> int:
     return 0 if ok else 1
 
 
+def _bool(text: str) -> bool:
+    return text.lower() in ("1", "true", "yes")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     steps = parser.add_subparsers(dest="step", required=True)
@@ -268,11 +486,37 @@ def main() -> int:
     p.add_argument("--ref", required=True)
     p.add_argument("--weights", required=True, help="converted LibreYOLO26 classification checkpoint")
 
+    p = steps.add_parser("reference-predict", help="(ref) official predict() on the selected images")
+    p.add_argument("--official", required=True)
+    p.add_argument("--coco", type=Path, required=True)
+    p.add_argument("--n", type=int, default=201)
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--device", default="cpu")
+    p.add_argument("--out", required=True)
+
+    p = steps.add_parser("compare-predict", help="LibreYOLO26 predict() against a reference bundle")
+    p.add_argument("--bundle", required=True)
+    p.add_argument("--weights", required=True)
+    p.add_argument("--device", default="cpu")
+    p.add_argument("--json", dest="json_out")
+    p.add_argument("--threads", type=int, default=None, help="torch CPU threads (the official CPU predictor: min(8, cpus - 1))")
+    p.add_argument("--fuse", type=_bool, default=True)
+    p.add_argument("--negative", choices=("bicubic",), default=None, help="change one preprocessing factor on purpose")
+    p.add_argument("--fuse-on", choices=("device", "cpu"), default="device", help="single factor: where BatchNorm is folded")
+    p.add_argument("--scale-on", choices=("cpu", "device"), default="cpu", help="single factor: where the input is scaled to 0-1")
+
     args = parser.parse_args()
     if args.step == "reference-raw":
         reference_raw(args.official, args.coco, args.seed, args.devices, args.out)
         return 0
-    return compare_raw(args.ref, args.weights)
+    if args.step == "compare-raw":
+        return compare_raw(args.ref, args.weights)
+    if args.step == "reference-predict":
+        reference_predict(args.official, args.coco, args.n, args.seed, args.device, args.out)
+        return 0
+    return compare_predict(
+        args.bundle, args.weights, args.device, args.json_out, args.threads, args.fuse, args.negative, args.fuse_on, args.scale_on
+    )
 
 
 if __name__ == "__main__":

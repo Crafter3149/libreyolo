@@ -1,19 +1,27 @@
-"""LibreYOLO26: YOLO26 detection wired into the LibreYOLO factory.
+"""LibreYOLO26: YOLO26 detection, segmentation and classification wired into the LibreYOLO factory.
 
-Anchor-free detector with two head branches and no distribution focal
-regression. By default it runs as the official predictor and validator do:
-the one-to-many branch with class-aware NMS at their default IoU (0.5 for
-``predict()``, 0.7 for ``val()``), on their Conv+BatchNorm-fused network.
-``end2end=True`` selects the one-to-one branch, reduced by top-K selection
-without NMS (the official ``predict(nms=False)``). ``fuse=False`` runs the
-loaded network as it is. ``train()`` trains both branches with the official
-YOLO26 loss, optimizer and schedule (:mod:`.trainer`). ``export()`` writes
-that network to ONNX or TorchScript (:mod:`.export`).
+One family, the task selected by ``task`` (:data:`TASKS`). Every task runs
+by default as the official predictor and validator run it, on their
+Conv+BatchNorm-fused network; ``fuse=False`` runs the loaded network as it
+is.
 
-Input: RGB 0-1, centered letterbox with gray (114) padding and the official
-rounding; prediction pads only to the next multiple of 32, validation gives
-each batch of images its own canvas (:mod:`libreyolo.preprocess.yolo26`).
-Sizes: n / s / m / l / x, all at 640.
+Detection and segmentation: an anchor-free detector with two head branches
+and no distribution focal regression. The default is the one-to-many branch
+with class-aware NMS at the official IoU (0.5 for ``predict()``, 0.7 for
+``val()``). ``end2end=True`` selects the one-to-one branch, reduced by top-K
+selection without NMS (the official ``predict(nms=False)``). ``train()``
+trains both branches with the official YOLO26 loss, optimizer and schedule
+(:mod:`.trainer`). ``export()`` writes that network to ONNX or TorchScript
+(:mod:`.export`). Input: RGB 0-1, centered letterbox with gray (114) padding
+and the official rounding; prediction pads only to the next multiple of 32,
+validation gives each batch of images its own canvas
+(:mod:`libreyolo.preprocess.yolo26`). Sizes: n / s / m / l / x, all at 640.
+
+Classification: the head's softmax over the classes, as ``Results.probs``.
+Input: RGB 0-1, the shorter side resized to the input size, center crop
+(:class:`~libreyolo.preprocess.yolo26.CenterCrop`). Sizes: n / s / m / l / x,
+all at 224. The options of the detection head (:data:`DETECTION_OPTIONS`)
+do not apply and are refused.
 
 LibreYOLO publishes no YOLO26 weights. Convert an official checkpoint with
 ``weights/convert_yolo26_weights.py`` and load the result by path.
@@ -22,23 +30,23 @@ LibreYOLO publishes no YOLO26 weights. Convert an official checkpoint with
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, field
 from functools import partial
 from itertools import chain
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, Mapping, Optional, Tuple
 
 import torch
 import torch.nn as nn
 from PIL import Image
 
 from ...data.imagenet import imagenet1k_names
-from ...postprocess.yolo26 import PREDICT_IOU, PREDICT_MASKS, VAL_IOU, MaskRule, postprocess
-from ...preprocess.yolo26 import Letterbox, preprocess_image, preprocess_numpy
+from ...postprocess.yolo26 import PREDICT_IOU, PREDICT_MASKS, VAL_IOU, MaskRule, postprocess, probabilities
+from ...preprocess.yolo26 import CLASSIFY_INPUT, Letterbox, preprocess_image, preprocess_numpy
 from ...tasks import normalize_task, task_to_suffix
 from ...training.callbacks import TrainCallbacks
 from ...training.ddp_spawn import ddp_aware
-from ...utils.image_loader import ImageInput
+from ...utils.image_loader import ImageInput, ImageLoader
 from ...validation.preprocessors import YOLO26ValPreprocessor
 from ..base import BaseModel
 from .config import YOLO26Config
@@ -52,6 +60,63 @@ _UNPUBLISHED_REASON = (
     "and load the converted file by path."
 )
 _TRAIN_DEFAULTS = YOLO26Config()
+_NECK_LAYERS = ("top_down_p3", "bottom_up_p4", "bottom_up_p5")
+
+
+# Options of the two-branch detection head: the branch (``end2end``), the
+# validator's per-batch canvases (``rect``) and the export's canvas policy
+# (``canvas``). A task without that head takes none of them.
+DETECTION_OPTIONS = ("end2end", "rect", "canvas")
+
+
+def _letterboxed(model, image: ImageInput, *, input_size, color_format: str):
+    """The image on the smallest stride-32 canvas holding it, and its :class:`Letterbox`."""
+    return preprocess_image(image, input_size=input_size, color_format=color_format, stride=STRIDES[-1])
+
+
+def _center_cropped(model, image: ImageInput, *, input_size, color_format: str):
+    """The image through the model's classification eval transform; a crop has no placement."""
+    img = ImageLoader.load(image, color_format=color_format)
+    return model._get_eval_transform(input_size)(img).unsqueeze(0), img, img.size, None
+
+
+def _center_crop_numpy(model) -> Callable:
+    def crop(img_rgb_hwc, input_size):
+        return model._get_eval_transform(input_size)(Image.fromarray(img_rgb_hwc)).numpy(), 1.0
+
+    return crop
+
+
+def _detections(
+    output,
+    *,
+    placement,
+    conf_thres: float,
+    iou_thres: float,
+    original_size: Tuple[int, int],
+    max_det: int,
+    end2end: bool,
+    multi_label: bool = False,
+    masks: MaskRule = PREDICT_MASKS,
+    **_,
+) -> Dict:
+    if not isinstance(placement, Letterbox):
+        raise TypeError(f"ratio must be the Letterbox the input was drawn with, got {type(placement).__name__}")
+    return postprocess(
+        output,
+        conf_thres=conf_thres,
+        iou_thres=iou_thres,
+        letterbox=placement,
+        original_size=original_size,
+        max_det=max_det,
+        end2end=end2end,
+        multi_label=multi_label,
+        masks=masks,
+    )
+
+
+def _probabilities(output, **_) -> Dict:
+    return probabilities(output)
 
 
 @dataclass(frozen=True)
@@ -65,6 +130,21 @@ class TaskInterface:
         marker_keys: State-dict keys every checkpoint of the task holds, with
             ``class_key``. A checkpoint belongs to the task with the most
             keys among those it holds all of.
+        preprocess: ``(model, image, input_size=, color_format=)`` to
+            ``(tensor, image, (width, height), placement)``, the placement
+            being what ``postprocess`` maps results back through.
+        preprocess_numpy: ``(model)`` to the calibration preprocessing,
+            ``(rgb hwc uint8, input_size)`` to ``(chw float32, ratio)``.
+        postprocess: The network's eval output to the result dict of one
+            image. It is called with the placement, the thresholds, the
+            original size and the head options.
+        detection: The task has the two-branch detection head, so
+            :data:`DETECTION_OPTIONS` apply to it.
+        predict_defaults: ``predict()`` arguments that default to the
+            official predictor's value.
+        eval_settings: The classification eval settings the model declares:
+            its eval transform is built from them
+            (``BaseModel._get_eval_transform``).
         official_names: The class names of the official checkpoints, when
             they are not the COCO names.
     """
@@ -73,6 +153,12 @@ class TaskInterface:
     nb_classes: int
     class_key: str
     marker_keys: Tuple[str, ...]
+    preprocess: Callable[..., tuple]
+    preprocess_numpy: Callable[..., tuple]
+    postprocess: Callable[..., Dict]
+    detection: bool = True
+    predict_defaults: Mapping[str, Any] = field(default_factory=dict)
+    eval_settings: Mapping[str, Any] = field(default_factory=dict)
     official_names: Optional[Callable[[], Dict[int, str]]] = None
 
     def holds(self, weights_dict: dict) -> bool:
@@ -80,16 +166,32 @@ class TaskInterface:
 
 
 _BOX_OUTPUT_KEY = "head.one_to_one_box.0.2.weight"
+_DETECTION = dict(
+    input_size=640,
+    nb_classes=80,
+    class_key="head.one_to_one_cls.0.2.weight",
+    preprocess=_letterboxed,
+    preprocess_numpy=lambda model: preprocess_numpy,
+    postprocess=_detections,
+    predict_defaults={"iou": PREDICT_IOU},
+)
 TASKS: Dict[str, TaskInterface] = {
-    "detect": TaskInterface(640, 80, "head.one_to_one_cls.0.2.weight", (_BOX_OUTPUT_KEY,)),
-    "segment": TaskInterface(
-        640, 80, "head.one_to_one_cls.0.2.weight", (_BOX_OUTPUT_KEY, "head.proto.cv1.conv.weight")
-    ),
+    "detect": TaskInterface(marker_keys=(_BOX_OUTPUT_KEY,), **_DETECTION),
+    "segment": TaskInterface(marker_keys=(_BOX_OUTPUT_KEY, "head.proto.cv1.conv.weight"), **_DETECTION),
     "classify": TaskInterface(
-        224, 1000, "head.linear.weight", ("head.conv.conv.weight", "backbone.psa.cv1.conv.weight"), imagenet1k_names
+        input_size=224,
+        nb_classes=1000,
+        class_key="head.linear.weight",
+        marker_keys=("head.conv.conv.weight", "backbone.psa.cv1.conv.weight"),
+        preprocess=_center_cropped,
+        preprocess_numpy=_center_crop_numpy,
+        postprocess=_probabilities,
+        detection=False,
+        eval_settings=asdict(CLASSIFY_INPUT),
+        official_names=imagenet1k_names,
     ),
 }
-assert set(TASKS) == set(HEADS)
+assert set(TASKS) == set(HEADS) == set(VALIDATORS)
 
 
 def _weight_name(size: str, task: str) -> str:
@@ -98,7 +200,7 @@ def _weight_name(size: str, task: str) -> str:
 
 
 class LibreYOLO26(BaseModel):
-    """YOLO26 object detector.
+    """YOLO26 detection, segmentation or classification model.
 
     Args:
         model_path: Path to a converted LibreYOLO26 checkpoint, a state dict,
@@ -111,7 +213,8 @@ class LibreYOLO26(BaseModel):
         end2end: Run the one-to-one branch with top-K selection and no NMS
             instead of the default one-to-many branch with NMS. Read at every
             ``predict()`` and ``val()``, so it can also be set on a loaded
-            model.
+            model. An option of the detection head: a classification model
+            refuses it and reads ``None``.
         fuse: Run inference on the network the official predictor and
             validator run (see :meth:`inference_network`) rather than on
             ``self.model`` as loaded. Read at every ``predict()`` and
@@ -126,6 +229,8 @@ class LibreYOLO26(BaseModel):
         >>> results = model("image.jpg", conf=0.25)
         >>> nms_free = LibreYOLO26("LibreYOLO26n.pt", size="n", end2end=True)
         >>> unfused = LibreYOLO26("LibreYOLO26n.pt", size="n", fuse=False)
+        >>> classifier = LibreYOLO26("LibreYOLO26n-cls.pt", size="n", task="classify")
+        >>> classifier("image.jpg").probs.top5
     """
 
     FAMILY = "yolo26"
@@ -215,13 +320,12 @@ class LibreYOLO26(BaseModel):
         nb_classes: Optional[int] = None,
         device: str = "auto",
         *,
-        end2end: bool = False,
+        end2end: Optional[bool] = None,
         fuse: bool = True,
         **kwargs,
     ):
-        for name, value in (("end2end", end2end), ("fuse", fuse)):
-            if not isinstance(value, bool):
-                raise TypeError(f"{name} must be True or False, got {value!r}")
+        if not isinstance(fuse, bool):
+            raise TypeError(f"fuse must be True or False, got {fuse!r}")
         if nb_classes is None:
             # An unsupported task is refused by the base constructor.
             task = normalize_task(kwargs.get("task"), default=self.DEFAULT_TASK)
@@ -233,14 +337,49 @@ class LibreYOLO26(BaseModel):
             device=device,
             **kwargs,
         )
+        spec = TASKS[self.task]
+        for name, value in spec.eval_settings.items():
+            setattr(self, name, value)
+        self.validator_class = VALIDATORS[self.task]
         self.end2end = end2end
         self.fuse = fuse
         if isinstance(model_path, str):
             self._load_weights(model_path)
 
+    def _detection_option(self, name: str, value, default):
+        """The value of one of :data:`DETECTION_OPTIONS`: ``default`` when ``value`` is None.
+
+        A task without the detection head has no such option: it refuses a
+        value and reads ``None``.
+        """
+        if TASKS[self.task].detection:
+            return default if value is None else value
+        if value is not None:
+            with_head = ", ".join(task for task, spec in TASKS.items() if spec.detection)
+            raise ValueError(
+                f"{name}={value!r}: {name} is an option of the YOLO26 detection head ({with_head}); "
+                f"a {self.task} model has no such head. Leave {name} unset."
+            )
+        return None
+
+    @property
+    def end2end(self) -> Optional[bool]:
+        return self._end2end
+
+    @end2end.setter
+    def end2end(self, value: Optional[bool]) -> None:
+        if value is not None and not isinstance(value, bool):
+            raise TypeError(f"end2end must be True or False, got {value!r}")
+        self._end2end = self._detection_option("end2end", value, False)
+
+    def _head_options(self) -> Dict[str, Any]:
+        """The keyword arguments the task's head takes: the branch, for the two-branch heads."""
+        return {"end2end": self.end2end} if TASKS[self.task].detection else {}
+
     def __call__(self, source=None, **kwargs):
-        """Predict with the official predictor's NMS IoU (0.5) unless ``iou`` is given."""
-        kwargs.setdefault("iou", PREDICT_IOU)
+        """Predict with the official predictor's defaults (NMS IoU 0.5 for the detection head) unless given."""
+        for name, value in TASKS[self.task].predict_defaults.items():
+            kwargs.setdefault(name, value)
         return super().__call__(source, **kwargs)
 
     def val(
@@ -251,21 +390,28 @@ class LibreYOLO26(BaseModel):
         conf: float = 0.001,
         iou: float = VAL_IOU,
         *args,
-        rect: bool = True,
+        rect: Optional[bool] = None,
         **kwargs,
     ) -> Dict:
         """:meth:`BaseModel.val` with the official validator's defaults.
 
-        NMS IoU 0.7, and with ``rect`` the official batches: images sorted by
-        aspect ratio, each batch on its own stride-aligned canvas
+        Detection and segmentation: NMS IoU 0.7, and with ``rect`` (the
+        default) the official batches: images sorted by aspect ratio, each
+        batch on its own stride-aligned canvas
         (:class:`~.validator.YOLO26Validator`). ``rect=False`` puts every
         image on the ``imgsz`` square, in dataset order. A segment model is
         validated with :class:`~.validator.YOLO26SegValidator`: box and mask
         metrics, the masks as the official validator draws them.
+
+        Classification: top-1 and top-5 accuracy over a folder-per-class
+        split (:class:`~.validator.YOLO26ClassifyValidator`); ``rect`` does
+        not apply and is refused.
         """
-        if not isinstance(rect, bool):
+        if rect is not None and not isinstance(rect, bool):
             raise TypeError(f"rect must be True or False, got {rect!r}")
-        self.validator_class = partial(VALIDATORS[self.task], rect=rect)
+        rect = self._detection_option("rect", rect, True)
+        validator = VALIDATORS[self.task]
+        self.validator_class = validator if rect is None else partial(validator, rect=rect)
         return super().val(data, batch, imgsz, conf, iou, *args, **kwargs)
 
     def _init_model(self) -> nn.Module:
@@ -298,42 +444,40 @@ class LibreYOLO26(BaseModel):
     def _get_available_layers(self) -> Dict[str, nn.Module]:
         # Hooks on these layers see the forward that inference runs.
         network = self.inference_network()
-        backbone, neck = network.backbone, network.neck
+        backbone = network.backbone
         return {
             "backbone_stage2": backbone.stage2,
             "backbone_stage3": backbone.stage3,
             "backbone_psa": backbone.psa,
-            "neck_top_down_p3": neck.top_down_p3,
-            "neck_bottom_up_p4": neck.bottom_up_p4,
-            "neck_bottom_up_p5": neck.bottom_up_p5,
+            # A network without a neck has none of these.
+            **{f"neck_{name}": layer for name, layer in network.neck.named_children() if name in _NECK_LAYERS},
         }
 
     # =====================================================================
     # Inference pipeline
     # =====================================================================
 
-    @staticmethod
-    def _get_preprocess_numpy():
-        return preprocess_numpy
+    def _get_preprocess_numpy(self):
+        return TASKS[self.task].preprocess_numpy(self)
 
     def _preprocess(
         self,
         image: ImageInput,
         color_format: str = "auto",
         input_size: Optional[int] = None,
-    ) -> Tuple[torch.Tensor, Image.Image, Tuple[int, int], Letterbox]:
-        """Letterbox onto the smallest stride-32 canvas holding the image.
+    ) -> Tuple[torch.Tensor, Image.Image, Tuple[int, int], Optional[Letterbox]]:
+        """The task's input: a letterbox onto the smallest stride-32 canvas
+        holding the image, or the center crop of a classification model.
 
         The fourth value, which the predict paths hand back to
-        :meth:`_postprocess` as ``ratio``, is the :class:`Letterbox` itself.
+        :meth:`_postprocess` as ``ratio``, is the :class:`Letterbox` itself;
+        a crop has none.
         """
         size = input_size if input_size is not None else self._get_input_size()
-        return preprocess_image(
-            image, input_size=size, color_format=color_format, stride=STRIDES[-1]
-        )
+        return TASKS[self.task].preprocess(self, image, input_size=size, color_format=color_format)
 
     def _forward(self, input_tensor: torch.Tensor) -> Any:
-        return self.inference_network()(input_tensor, end2end=self.end2end)
+        return self.inference_network()(input_tensor, **self._head_options())
 
     def _postprocess(
         self,
@@ -343,34 +487,34 @@ class LibreYOLO26(BaseModel):
         original_size: Tuple[int, int],
         max_det: int = 300,
         *,
-        ratio: Letterbox,
-        multi_label: bool = False,
-        masks: MaskRule = PREDICT_MASKS,
-        **kwargs,
+        ratio: Optional[Letterbox],
+        **options,
     ) -> Dict:
-        """Detections in original-image pixels, with ``(N, H, W)`` bool masks
-        on the original image for segmentation.
+        """The task's result for one image.
 
-        ``ratio`` is the :class:`Letterbox` the input was drawn with: the
-        predict paths hand back the one :meth:`_preprocess` returned, the
-        validator the one of the image's batch. ``multi_label`` lets an
-        anchor enter NMS once per class above ``conf_thres``, as the official
-        validator does; the official predictor keeps one class per anchor.
-        ``masks`` is the official predictor's mask rule unless the validator
-        passes its own (:mod:`libreyolo.postprocess.yolo26`).
+        Detection and segmentation: detections in original-image pixels,
+        with ``(N, H, W)`` bool masks on the original image for
+        segmentation. ``ratio`` is the :class:`Letterbox` the input was drawn
+        with: the predict paths hand back the one :meth:`_preprocess`
+        returned, the validator the one of the image's batch. Two options:
+        ``multi_label`` lets an anchor enter NMS once per class above
+        ``conf_thres``, as the official validator does (the official
+        predictor keeps one class per anchor); ``masks`` is the official
+        predictor's mask rule unless the validator passes its own
+        (:mod:`libreyolo.postprocess.yolo26`).
+
+        Classification: ``{"probs": (nc,)}``, the head's softmax; the
+        thresholds and ``ratio`` are not read.
         """
-        if not isinstance(ratio, Letterbox):
-            raise TypeError(f"ratio must be the Letterbox the input was drawn with, got {type(ratio).__name__}")
-        return postprocess(
+        return TASKS[self.task].postprocess(
             output,
+            placement=ratio,
             conf_thres=conf_thres,
             iou_thres=iou_thres,
-            letterbox=ratio,
             original_size=original_size,
             max_det=max_det,
-            end2end=self.end2end,
-            multi_label=multi_label,
-            masks=masks,
+            **self._head_options(),
+            **options,
         )
 
     # =====================================================================

@@ -1,4 +1,9 @@
-"""YOLO26 validation on the official validator's batches, for either task.
+"""YOLO26 validation as the official validators run it, for every task.
+
+Classification is validated by :class:`YOLO26ClassifyValidator`: top-1 and
+top-5 accuracy over a folder-per-class split, each image through the
+model's own eval transform. The rest of this module is detection and
+segmentation.
 
 The official YOLO26 validator does not put every image on one square canvas:
 it sorts the images by aspect ratio and gives each batch the smallest
@@ -22,6 +27,7 @@ from torch.utils.data import DataLoader, Subset
 
 from ...postprocess.yolo26 import VAL_MASKS
 from ...preprocess.yolo26 import ValBatch, val_batches
+from ...validation.classify_validator import ClassifyValidator
 from ...validation.detection_validator import DetectionValidator, SegmentationValidator
 from .nn import STRIDES
 
@@ -150,8 +156,24 @@ class YOLO26SegValidator(YOLO26Validator, SegmentationValidator):
     postprocess_options = {"masks": VAL_MASKS}
 
 
+class YOLO26ClassifyValidator(ClassifyValidator):
+    """Classification validation: top-1 and top-5 accuracy of the logits.
+
+    LibreYOLO's classification validator, on the model's eval transform
+    (:class:`~libreyolo.preprocess.yolo26.CenterCrop`). The official
+    validator ranks the head's softmax instead of its logits, which orders
+    the classes the same way.
+    """
+
+
 # The validator of each task.
-VALIDATORS = {"detect": YOLO26Validator, "segment": YOLO26SegValidator}
+VALIDATORS = {"detect": YOLO26Validator, "segment": YOLO26SegValidator, "classify": YOLO26ClassifyValidator}
 
 
-__all__ = ["BatchCanvasDataset", "VALIDATORS", "YOLO26SegValidator", "YOLO26Validator"]
+__all__ = [
+    "BatchCanvasDataset",
+    "VALIDATORS",
+    "YOLO26ClassifyValidator",
+    "YOLO26SegValidator",
+    "YOLO26Validator",
+]

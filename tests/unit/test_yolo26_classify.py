@@ -2,16 +2,18 @@
 
 PR-gate safe: no real weights, no network. Numerical parity against the
 official ``yolo26{n,s,m,l,x}-cls.pt`` is ``weights/parity_yolo26_classify.py``;
-these tests pin the layout those checkpoints need, the key mapping and the
-factory.
+these tests pin the layout those checkpoints need, the key mapping, the
+factory and the input and output of ``predict()``.
 """
 
 from __future__ import annotations
 
 from functools import lru_cache
 
+import numpy as np
 import pytest
 import torch
+from PIL import Image
 
 from libreyolo import LibreYOLO, LibreYOLO26
 from libreyolo.data.imagenet import imagenet1k_names, imagenet1k_synset_list
@@ -238,3 +240,122 @@ def test_port_constants_cover_the_task():
     assert LibreYOLO26.__dict__["SUPPORTED_TASKS"] == ("detect", "segment", "classify")
     assert LibreYOLO26.__dict__["TASK_INPUT_SIZES"]["classify"] == {size: 224 for size in YOLO26_SIZES}
     assert LibreYOLO26.detect_task_from_filename("LibreYOLO26s-cls.pt") == "classify"
+
+
+# =============================================================================
+# predict(): the official center crop, the head's softmax, no detection options
+# =============================================================================
+
+
+def _random_model(nb_classes: int = 5, **kwargs) -> LibreYOLO26:
+    torch.manual_seed(0)
+    model = LibreYOLO26(size="n", nb_classes=nb_classes, device="cpu", task="classify", **kwargs)
+    _trained_batchnorm(model.model)
+    model.model.eval()
+    return model
+
+
+def _image(width: int, height: int) -> Image.Image:
+    return Image.fromarray((np.random.default_rng(0).random((height, width, 3)) * 255).astype(np.uint8))
+
+
+def test_predict_returns_probabilities_and_no_boxes():
+    model = _random_model()
+    result = model.predict(_image(500, 360))
+    assert result.boxes is None and result.masks is None
+    assert result.probs.data.shape == (5,)
+    assert float(result.probs.data.sum()) == pytest.approx(1.0, abs=1e-5)
+    assert result.probs.top1 == int(result.probs.data.argmax())
+    assert result.orig_shape == (360, 500)
+
+
+def test_the_input_is_the_center_square_of_the_image_at_0_to_1_rgb():
+    # 448 x 224: the shorter side already has the input size, so nothing is
+    # resized and the crop is the middle 224 columns.
+    pixels = np.zeros((224, 448, 3), dtype=np.uint8)
+    pixels[:, :112] = (255, 0, 0)
+    pixels[:, 112:336] = (0, 51, 0)
+    pixels[:, 336:] = (0, 0, 255)
+    tensor, _, original_size, placement = _random_model()._preprocess(Image.fromarray(pixels))
+    assert tensor.shape == (1, 3, 224, 224) and tensor.dtype == torch.float32
+    assert original_size == (448, 224) and placement is None
+    expected = torch.zeros(1, 3, 224, 224)
+    expected[:, 1] = 51 / 255
+    assert torch.equal(tensor, expected)
+
+
+def test_the_shorter_side_is_resized_to_the_input_size_before_the_crop():
+    pixels = np.zeros((100, 300, 3), dtype=np.uint8)
+    pixels[:, 100:200] = 255  # the middle third, which is the center square
+    tensor = _random_model()._preprocess(Image.fromarray(pixels))[0]
+    assert tensor.shape == (1, 3, 224, 224)
+    # Away from the square's left and right edges the bilinear resize sees white only.
+    assert torch.equal(tensor[..., 8:-8], torch.ones(1, 3, 224, 208))
+
+
+def test_numpy_bgr_input_is_read_as_bgr():
+    model = _random_model()
+    bgr = np.zeros((224, 224, 3), dtype=np.uint8)
+    bgr[..., 0] = 255
+    tensor = model._preprocess(bgr)[0]
+    assert tensor[0, :, 0, 0].tolist() == [0.0, 0.0, 1.0]
+
+
+def test_predict_builds_its_input_from_the_declared_eval_settings():
+    model = _random_model()
+    assert (model.crop_pct, model.interpolation) == (1.0, "bilinear")
+    assert (model.norm_mean, model.norm_std) == ((0.0, 0.0, 0.0), (1.0, 1.0, 1.0))
+    image = _image(320, 256)
+    default = model._preprocess(image)[0]
+    assert torch.equal(default, model._get_eval_transform(224)(image)[None])
+    model.interpolation = "bicubic"
+    assert not torch.equal(model._preprocess(image)[0], default)
+
+
+def test_a_detection_model_declares_no_classification_eval_settings():
+    model = LibreYOLO26(size="n", device="cpu")
+    assert not any(hasattr(model, name) for name in ("crop_pct", "interpolation", "norm_mean", "norm_std"))
+
+
+def test_the_result_is_the_softmax_the_network_computed():
+    model = _random_model()
+    x = model._preprocess(_image(300, 300))[0]
+    with torch.no_grad():
+        output = model._forward(x)
+    result = model._postprocess(output, 0.25, 0.5, (300, 300), ratio=None)
+    assert set(result) == {"probs"}
+    assert torch.equal(result["probs"], output["probs"][0])
+
+
+def test_inference_runs_the_fused_network_unless_fuse_is_off():
+    model = _random_model()
+    fused = model.inference_network()
+    assert fused is not model.model
+    assert not any(isinstance(m, torch.nn.BatchNorm2d) for m in fused.modules())
+    x = torch.rand(1, 3, 224, 224)
+    with torch.no_grad():
+        torch.testing.assert_close(model._forward(x)["logits"], model.model(x)["logits"], rtol=1e-4, atol=1e-4)
+    model.fuse = False
+    assert model.inference_network() is model.model
+
+
+def test_a_list_of_images_gets_one_result_each():
+    model = _random_model()
+    results = model.predict([_image(300, 240), _image(240, 300), _image(224, 224)], batch=2)
+    assert [r.probs.data.shape for r in results] == [(5,)] * 3
+    assert [r.orig_shape for r in results] == [(240, 300), (300, 240), (224, 224)]
+
+
+def test_hook_layers_are_the_backbone_s():
+    assert _random_model().get_available_layer_names() == ["backbone_psa", "backbone_stage2", "backbone_stage3"]
+
+
+@pytest.mark.parametrize("value", [True, False])
+def test_end2end_is_refused(value):
+    with pytest.raises(ValueError, match="end2end is an option of the YOLO26 detection head"):
+        LibreYOLO26(size="n", device="cpu", task="classify", end2end=value)
+    model = _random_model()
+    assert model.end2end is None
+    with pytest.raises(ValueError, match="a classify model has no such head"):
+        model.end2end = value
+    model.end2end = None
