@@ -130,8 +130,8 @@ def _logits(run, inputs: list) -> torch.Tensor:
 # ``close``: FP32 rounding of another kernel or of a fold on another device.
 # ``tf32``: TF32 convolutions; the same classes, and the file must sit as far
 # from native as native with TF32 on does. ``differ``: the wrong file.
-_CLOSE = 1e-5
-_TF32 = 2e-2
+_CLOSE_TOL = 1e-5
+_TF32_TOL = 2e-2
 
 
 def raw(weights: str, exports: str, bundle_path: str, n: int | None, threads: int | None) -> int:
@@ -156,11 +156,11 @@ def raw(weights: str, exports: str, bundle_path: str, n: int | None, threads: in
         net = model.inference_network()
         net64 = copy.deepcopy(net).double()
 
-        def native(x, tf32: bool = False):
+        def native(x, tf32: bool = False, net=net, device=device):
             with torch.no_grad(), _TF32(tf32):
                 return (net(x.to(device))["logits"],)
 
-        def float64(x):
+        def float64(x, net64=net64, device=device):
             with torch.no_grad():
                 return (net64(x.to(device).double())["logits"],)
 
@@ -196,9 +196,9 @@ def raw(weights: str, exports: str, bundle_path: str, n: int | None, threads: in
             all_top1 = top1 == len(inputs)
             passed = {
                 "equal": logit == 0,
-                "close": all_top1 and prob <= _CLOSE,
-                "tf32": all_top1 and prob <= _TF32,
-                "differ": prob > _TF32,
+                "close": all_top1 and prob <= _CLOSE_TOL,
+                "tf32": all_top1 and prob <= _TF32_TOL,
+                "differ": prob > _TF32_TOL,
             }[expected]
             ok &= passed
             cell = "-" if prob_tf32 is None else f"{prob_tf32:.3g}"
@@ -206,7 +206,6 @@ def raw(weights: str, exports: str, bundle_path: str, n: int | None, threads: in
                 f"| {name} | {device} | {setting} | {logit:.3g} | {prob:.3g} | {cell} | {to_exact:.3g} | {top1}/{len(inputs)} | "
                 f"{expected} | {'ok' if passed else 'FAIL'} |"
             )
-        del model, net, net64
     print("RAW EXPORT PARITY OK" if ok else "RAW EXPORT PARITY: rows marked FAIL")
     return 0 if ok else 1
 
@@ -256,19 +255,18 @@ def predict(weights: str, exports: str, bundle_path: str, n: int | None, threads
         wrong = name.startswith(_WRONG)
         metadata_ok = backend.task == "classify" and names_equal and settings_equal and backend.yolo26 is None
         if wrong:
-            passed = prob > _TF32
+            passed = prob > _TF32_TOL
         else:
             # TorchScript runs torch's own kernels: the same numbers. onnxruntime
             # rounds in its own, as the raw step shows against float64.
             exact = entry["format"] == "torchscript"
-            passed = metadata_ok and top1 == len(rows) and top5 == len(rows) and (prob == 0 if exact else prob <= _CLOSE)
+            passed = metadata_ok and top1 == len(rows) and top5 == len(rows) and (prob == 0 if exact else prob <= _CLOSE_TOL)
         ok &= passed
         report[name] = {"top1": top1, "top5": top5, "prob": prob, "official_top1": official_top1, "official_prob": official_prob}
         print(
             f"| {name} | {backend.task} | {names_equal} | {settings_equal} | {backend.yolo26} | {top1}/{len(rows)} | {top5}/{len(rows)} | "
             f"{prob:.3g} | {official_top1}/{len(rows)} | {official_prob:.3g} | {'differ' if wrong else 'equal'} | {'ok' if passed else 'FAIL'} |"
         )
-        del backend
     print("EXPORT PREDICT PARITY OK" if ok else "EXPORT PREDICT PARITY: rows marked FAIL")
     if json_out:
         Path(json_out).write_text(json.dumps(report, indent=1))
@@ -305,7 +303,7 @@ def trained(weights: str, data: str, out_dir: str, n: int) -> int:
             f"top-1 equal native {top1}/{len(images)}; max abs probability {prob:.3g}"
         )
         ok &= same_names and backend.task == "classify" and backend.nb_classes == len(classes)
-        ok &= top1 == len(images) and prob <= _CLOSE
+        ok &= top1 == len(images) and prob <= _CLOSE_TOL
     print("TRAINED EXPORT OK" if ok else "TRAINED EXPORT: see above")
     return 0 if ok else 1
 

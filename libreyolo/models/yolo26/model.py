@@ -600,7 +600,9 @@ class LibreYOLO26(BaseModel):
 
         Returns:
             Training results dict with final_loss, best_mAP50, best_mAP50_95, etc.
-            For classification the best scores are the top-1 accuracy.
+            For classification ``best_mAP50`` is the best epoch's top-1
+            accuracy and ``best_mAP50_95`` the score it was picked by, the
+            mean of top-1 and top-5.
         """
         from .trainer import TRAINERS
 

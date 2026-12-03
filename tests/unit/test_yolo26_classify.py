@@ -560,7 +560,7 @@ def exported(tmp_path_factory):
 
 @pytest.mark.parametrize("fmt", EXPORT_FORMATS)
 def test_backend_reads_the_task_names_and_eval_settings_from_the_file(exported, fmt):
-    model, path = exported(fmt)
+    _, path = exported(fmt)
     backend = LibreYOLO(path, device="cpu")
     assert (backend.task, backend.model_family, backend.nb_classes) == ("classify", "yolo26", 5)
     assert backend.names == EXPORT_NAMES
