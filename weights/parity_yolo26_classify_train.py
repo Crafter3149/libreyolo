@@ -33,12 +33,16 @@ the same inputs and exits non-zero when a target is missed.
    pick AdamW, ``long`` makes it pick MuSGD. With 3 epochs of 4 batches the
    warmup spans 8 batches: accumulation ramps from 1 to 4, learning rates
    rise from 0 and momentum from 0.8. The compare checks every optimizer
-   step's learning rate and momentum per group, every batch's loss, and the
-   weights and buffers after the last step (max abs difference within
-   ``--tol``), and the EMA weights the same way. ``--amp`` runs both sides
-   with mixed precision instead. ``--break bias-warmup`` (bias warmup
-   starting at 0.1), ``--break accumulate`` (nbs 32) and ``--break sum``
-   (the loss summed over the images) must fail.
+   step's learning rate and momentum per group, every batch's loss (within
+   1e-5 relative) and accumulation count, and the weights and buffers after
+   the last step (max abs difference within ``--tol``), and the EMA weights
+   the same way. ``--amp`` runs both sides with mixed precision instead.
+   ``--break bias-warmup`` (bias warmup starting at 0.1), ``--break
+   accumulate`` (nbs 32) and ``--break sum`` (the loss summed over the
+   images) must fail. ``--ema-lerp`` is a single factor: LibreYOLO's EMA
+   computes ``d * ema + (1 - d) * model`` and the official one
+   ``ema + (1 - d) * (model - ema)``; with the flag LibreYOLO's EMA takes
+   the official form, which isolates what the form changes.
 
        python weights/parity_yolo26_classify_train.py step-reference --official yolo26n-cls.pt --coco coco --data imagenet1000 --out step-n.pt
        python weights/parity_yolo26_classify_train.py step-compare --bundle step-n.pt --weights LibreYOLO26n-cls.pt --data imagenet1000
@@ -338,8 +342,30 @@ def step_reference(
     print(f"{type(trainer.optimizer).__name__}: {len(steps)} steps over {len(losses)} batches; wrote {out}")
 
 
+def _official_ema_form(ema) -> None:
+    """Make a LibreYOLO ``ModelEMA`` interpolate as the official one does."""
+
+    def update(model) -> None:
+        with torch.no_grad():
+            ema.updates += 1
+            decay = ema.decay(ema.updates)
+            state = model.state_dict()
+            pairs = [(v, state[k]) for k, v in ema.ema.state_dict().items() if v.dtype.is_floating_point]
+            torch._foreach_lerp_([a for a, _ in pairs], [b for _, b in pairs], 1 - decay)
+
+    ema.update = update
+
+
 def step_compare(
-    bundle_path: str, weights: str, data: str, project: str, device: str, tol: float, broken: str | None, json_out: str | None
+    bundle_path: str,
+    weights: str,
+    data: str,
+    project: str,
+    device: str,
+    tol: float,
+    broken: str | None,
+    json_out: str | None,
+    ema_lerp: bool = False,
 ) -> int:
     from _conversion_utils import add_repo_root_to_path
 
@@ -383,6 +409,8 @@ def step_compare(
     trainer.setup()
     if broken == "bias-warmup":  # bias groups warm up from 0.1 although "auto" starts them at 0
         trainer.lr_scheduler = dataclasses.replace(trainer.lr_scheduler, warmup_bias_lr=0.1)
+    if ema_lerp:
+        _official_ema_form(trainer.ema_model)
     _deterministic()
     steps, losses = [], []
     _record_steps(trainer.optimizer, steps, "kind")
@@ -423,12 +451,15 @@ def step_compare(
     loss_rows = []
     for i, (ours, ref) in enumerate(zip(losses, bundle["losses"])):
         rel = abs(ours["loss"] - ref["loss"]) / max(abs(ref["loss"]), 1e-12)
-        ok &= ours["accumulate"] == ref["accumulate"]
+        ok &= ours["accumulate"] == ref["accumulate"] and rel <= 1e-5
         loss_rows.append({"batch": i, "loss": ours["loss"], "loss_ref": ref["loss"], "rel": rel, "accumulate": (ours["accumulate"], ref["accumulate"])})
     worst, ema_worst = max(diffs, key=diffs.get), max(ema, key=ema.get)
     ok &= diffs[worst] <= tol and ema[ema_worst] <= tol
 
-    print(f"bundle {bundle['official']} {bundle['optimizer']} ({bundle['run_length']} run), args {bundle['args']}; break={broken}")
+    print(
+        f"bundle {bundle['official']} {bundle['optimizer']} ({bundle['run_length']} run), args {bundle['args']}; "
+        f"break={broken}; EMA form {'official (lerp)' if ema_lerp else 'LibreYOLO (mul, add)'}"
+    )
     print(f"starting weights equal: max abs diff {max(start.values()):.1e} over {len(start)} tensors")
     print(f"optimizer steps: ours {len(steps)}, official {len(bundle['steps'])}; batches ours {len(losses)}, official {len(bundle['losses'])}")
     print("| step | groups equal (kind, size, lr, momentum) | lr of non-empty groups |")
@@ -502,6 +533,7 @@ def main() -> int:
     p.add_argument("--device", default=default_device)
     p.add_argument("--tol", type=float, default=1e-5)
     p.add_argument("--break", dest="broken", choices=("bias-warmup", "accumulate", "sum"), default=None)
+    p.add_argument("--ema-lerp", action="store_true", help="single factor: the official EMA interpolation form")
     p.add_argument("--json", dest="json_out")
 
     args = parser.parse_args()
@@ -515,7 +547,9 @@ def main() -> int:
             args.official, args.out, args.coco, args.data, args.run_length, args.epochs, args.project, args.device, args.amp, args.seed
         )
         return 0
-    return step_compare(args.bundle, args.weights, args.data, args.project, args.device, args.tol, args.broken, args.json_out)
+    return step_compare(
+        args.bundle, args.weights, args.data, args.project, args.device, args.tol, args.broken, args.json_out, args.ema_lerp
+    )
 
 
 if __name__ == "__main__":

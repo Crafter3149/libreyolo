@@ -29,8 +29,9 @@ is a folder-per-class dataset root holding ``train/`` and ``val/``.
    stores them. Prints the loss curves and the final top-1 and top-5.
 4. ``lifecycle`` (LibreYOLO): a short fine-tune on a dataset with its own
    class names; its checkpoint is reloaded strictly into a new model,
-   validated and used to predict; a run stopped after one epoch is resumed
-   with ``resume=True``; a network trained from scratch
+   validated and used to predict; ``save()`` writes a checkpoint that
+   reloads to the same tensors, names and prediction; a run stopped after
+   one epoch is resumed with ``resume=True``; a network trained from scratch
    (``pretrained=False``) runs one epoch.
 
        python weights/train_yolo26_classify_e2e.py official-train --official yolo26n-cls.pt --data imagenette160 --seed 0
@@ -330,6 +331,22 @@ def lifecycle(args) -> int:
     ok &= reloaded.task == "classify" == checkpoint.get("task")
     ok &= reloaded.nb_classes == len(classes) and report["finetune"]["names"] == classes
     ok &= report["finetune"]["predict_probabilities"] == [len(classes)]
+
+    # save(): the written checkpoint reloads to the same tensors, names and prediction.
+    saved = _load(reloaded.save(str(args.root / "lifecycle-saved-cls.pt")))
+    state, again = reloaded.model.state_dict(), saved.model.state_dict()
+    report["save"] = {
+        "task": saved.task,
+        "tensors_equal": sum(torch.equal(again[key], value) for key, value in state.items()),
+        "tensors": len(state),
+        "names_equal": saved.names == reloaded.names,
+        "eval_settings_equal": all(
+            getattr(saved, name) == getattr(reloaded, name) for name in ("crop_pct", "interpolation", "norm_mean", "norm_std")
+        ),
+        "predict_max_abs": float((saved.predict(image).probs.data - predicted.probs.data).abs().max()),
+    }
+    ok &= saved.task == "classify" and report["save"]["tensors_equal"] == len(state) and report["save"]["names_equal"]
+    ok &= report["save"]["eval_settings_equal"] and report["save"]["predict_max_abs"] == 0
 
     # A run of 3 epochs stopped after the first, then resume=True from its last.pt.
     try:

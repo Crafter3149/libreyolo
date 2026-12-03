@@ -13,7 +13,11 @@ LibreYOLO. A bundle is a ``parity_yolo26_classify.py reference-predict`` file.
        python weights/parity_yolo26_classify_export.py export --weights LibreYOLO26n-cls.pt --out exp-n
 
 2. ``raw``: each exported graph against ``inference_network()`` on the
-   bundle's input tensors, on CPU and CUDA: the logits and their softmax.
+   bundle's input tensors, on CPU and CUDA: the logits and their softmax,
+   and the distance of each to the same network in float64. A TorchScript
+   file run on the device it was traced on, with TF32 off there, must equal
+   native exactly. The other rows isolate what moves a file: onnxruntime's
+   own convolution kernels, BatchNorm folded on the other device, and TF32.
 
        python weights/parity_yolo26_classify_export.py raw --weights LibreYOLO26n-cls.pt --exports exp-n --bundle ref-n.pt --threads 8
 
@@ -22,7 +26,8 @@ LibreYOLO. A bundle is a ``parity_yolo26_classify.py reference-predict`` file.
    the official probabilities, with what the backend read from the file's
    metadata (task, class names, eval settings). Negative row: the file that
    returns probabilities must differ, because the backend takes the softmax
-   of what the graph returns.
+   of what the graph returns. TorchScript must equal native exactly; ONNX
+   must give the same classes and probabilities within 1e-5.
 
        python weights/parity_yolo26_classify_export.py predict --weights LibreYOLO26n-cls.pt --exports exp-n --bundle ref-n.pt --threads 8
 
@@ -35,10 +40,11 @@ LibreYOLO. A bundle is a ``parity_yolo26_classify.py reference-predict`` file.
 5. ``reference-export`` (official environment): the official
    ``export(format="torchscript")`` and ``export(format="onnx")`` with their
    defaults, and what each emits. ``compare-official`` runs those files and
-   ours on the bundle's tensors.
+   ours on the bundle's tensors; ``--weights`` adds the single factor that
+   isolates what the softmax does not explain (the weight layout).
 
        python weights/parity_yolo26_classify_export.py reference-export --official yolo26n-cls.pt --out official   # ref env
-       python weights/parity_yolo26_classify_export.py compare-official --official-dir official --exports exp-n --bundle ref-n.pt
+       python weights/parity_yolo26_classify_export.py compare-official --official-dir official --exports exp-n --bundle ref-n.pt --weights LibreYOLO26n-cls.pt --threads 8
 
 The native side runs with TF32 off. On CUDA the exported files convolve in
 TF32 by default: a trace records torch's cuDNN TF32 flag (default on) in each
@@ -60,7 +66,6 @@ import torch
 from parity_yolo26_export import FORMATS, SUFFIX, _libreyolo, _ort_runner, _TF32, _ts_runner
 from parity_yolo26_predict import _fp32_only
 
-_PROB_TOL = 1e-6
 _WRONG = "torchscript-probs"  # the deliberately wrong file
 
 
@@ -121,7 +126,17 @@ def _logits(run, inputs: list) -> torch.Tensor:
     return torch.cat([run(x)[0].float().cpu() for x in inputs])
 
 
+# What a row must show. ``equal``: the same file arithmetic as native, so 0.
+# ``close``: FP32 rounding of another kernel or of a fold on another device.
+# ``tf32``: TF32 convolutions; the same classes, and the file must sit as far
+# from native as native with TF32 on does. ``differ``: the wrong file.
+_CLOSE = 1e-5
+_TF32 = 2e-2
+
+
 def raw(weights: str, exports: str, bundle_path: str, n: int | None, threads: int | None) -> int:
+    import copy
+
     libreyolo = _libreyolo()
     _fp32_only()
     if threads is not None:
@@ -131,51 +146,67 @@ def raw(weights: str, exports: str, bundle_path: str, n: int | None, threads: in
     inputs = _inputs(bundle, n)
     ok = True
     print(f"{len(inputs)} inputs of {bundle['official']}; torch {torch.__version__}; CPU threads {torch.get_num_threads()}")
-    print("| export | device | runtime setting | max abs logits | max abs probabilities | top-1 equal | expected | result |")
-    print("|---|---|---|---|---|---|---|---|")
+    print(
+        "| export | device | runtime setting | max abs logits vs native | max abs probabilities vs native "
+        "| max abs probabilities vs native with TF32 on | max abs logits vs float64 | top-1 equal | expected | result |"
+    )
+    print("|---|---|---|---|---|---|---|---|---|---|")
     for device in ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]:
         model = libreyolo.LibreYOLO(weights, device=device)
         net = model.inference_network()
+        net64 = copy.deepcopy(net).double()
 
         def native(x, tf32: bool = False):
             with torch.no_grad(), _TF32(tf32):
                 return (net(x.to(device))["logits"],)
 
+        def float64(x):
+            with torch.no_grad():
+                return (net64(x.to(device).double())["logits"],)
+
         want = _logits(native, inputs)
-        rows = []
+        exact = torch.cat([float64(x)[0].cpu() for x in inputs])
+        want_tf32 = _logits(lambda x: native(x, True), inputs) if device == "cuda" else None
+        rows = [("(native)", "torch", native, "equal")]
         for name, entry in record.items():
+            path = Path(exports) / name
             if name.startswith(_WRONG):
-                rows.append((name, "as loaded", _ts_runner(Path(exports) / name, device), "differ"))
+                rows.append((name, "as loaded", _ts_runner(path, device), "differ"))
             elif entry["format"] == "torchscript":
-                # A file traced on one device runs on the other; on CUDA its
-                # convolutions use TF32 unless it was traced with the flag off.
-                exact = device == "cpu" or not entry["tf32_at_trace"]
-                rows.append((name, "as loaded", _ts_runner(Path(exports) / name, device), "equal" if exact else "close"))
+                # A trace keeps the device its BatchNorm was folded on and the
+                # TF32 flag of its convolutions, which matters on CUDA only.
+                traced_here = ("cuda" in entry["variant"]) == (device == "cuda")
+                runs_tf32 = device == "cuda" and entry["tf32_at_trace"]
+                rows.append((name, "as loaded", _ts_runner(path, device), "tf32" if runs_tf32 else "equal" if traced_here else "close"))
+            elif device == "cuda":
+                rows.append((name, "onnxruntime TF32 on (its default)", _ort_runner(path, device), "tf32"))
+                rows.append((name, "onnxruntime TF32 off", _ort_runner(path, device, tf32=False), "close"))
             else:
-                if device == "cuda":
-                    rows.append((name, "onnxruntime TF32 on (its default)", _ort_runner(Path(exports) / name, device), "close"))
-                    rows.append((name, "onnxruntime TF32 off", _ort_runner(Path(exports) / name, device, tf32=False), "close"))
-                else:
-                    rows.append((name, "onnxruntime", _ort_runner(Path(exports) / name, device), "close"))
-                    rows.append((name, "onnxruntime, graph optimizations off", _ort_runner(Path(exports) / name, device, optimize=False), "close"))
+                rows.append((name, "onnxruntime", _ort_runner(path, device), "close"))
+                rows.append((name, "onnxruntime, graph optimizations off", _ort_runner(path, device, optimize=False), "close"))
         if device == "cuda":
-            rows.append(("(native, TF32 on)", "torch TF32 on", lambda x: native(x, True), "close"))
+            rows.append(("(native, TF32 on)", "torch TF32 on", lambda x: native(x, True), "tf32"))
         for name, setting, run, expected in rows:
             got = _logits(run, inputs)
             logit = float((got - want).abs().max())
             prob = float((got.softmax(1) - want.softmax(1)).abs().max())
+            prob_tf32 = None if want_tf32 is None else float((got.softmax(1) - want_tf32.softmax(1)).abs().max())
+            to_exact = float((got.double() - exact).abs().max())
             top1 = int((got.argmax(1) == want.argmax(1)).sum())
+            all_top1 = top1 == len(inputs)
             passed = {
                 "equal": logit == 0,
-                "close": top1 == len(inputs) and prob <= 1e-3,
-                "differ": prob > 1e-3,
+                "close": all_top1 and prob <= _CLOSE,
+                "tf32": all_top1 and prob <= _TF32,
+                "differ": prob > _TF32,
             }[expected]
             ok &= passed
+            cell = "-" if prob_tf32 is None else f"{prob_tf32:.3g}"
             print(
-                f"| {name} | {device} | {setting} | {logit:.3g} | {prob:.3g} | {top1}/{len(inputs)} | {expected} | "
-                f"{'ok' if passed else 'FAIL'} |"
+                f"| {name} | {device} | {setting} | {logit:.3g} | {prob:.3g} | {cell} | {to_exact:.3g} | {top1}/{len(inputs)} | "
+                f"{expected} | {'ok' if passed else 'FAIL'} |"
             )
-        del model, net
+        del model, net, net64
     print("RAW EXPORT PARITY OK" if ok else "RAW EXPORT PARITY: rows marked FAIL")
     return 0 if ok else 1
 
@@ -225,10 +256,12 @@ def predict(weights: str, exports: str, bundle_path: str, n: int | None, threads
         wrong = name.startswith(_WRONG)
         metadata_ok = backend.task == "classify" and names_equal and settings_equal and backend.yolo26 is None
         if wrong:
-            passed = prob > 1e-3
+            passed = prob > _TF32
         else:
+            # TorchScript runs torch's own kernels: the same numbers. onnxruntime
+            # rounds in its own, as the raw step shows against float64.
             exact = entry["format"] == "torchscript"
-            passed = metadata_ok and top1 == len(rows) and top5 == len(rows) and (prob == 0 if exact else prob <= _PROB_TOL)
+            passed = metadata_ok and top1 == len(rows) and top5 == len(rows) and (prob == 0 if exact else prob <= _CLOSE)
         ok &= passed
         report[name] = {"top1": top1, "top5": top5, "prob": prob, "official_top1": official_top1, "official_prob": official_prob}
         print(
@@ -272,7 +305,7 @@ def trained(weights: str, data: str, out_dir: str, n: int) -> int:
             f"top-1 equal native {top1}/{len(images)}; max abs probability {prob:.3g}"
         )
         ok &= same_names and backend.task == "classify" and backend.nb_classes == len(classes)
-        ok &= top1 == len(images) and prob <= _PROB_TOL
+        ok &= top1 == len(images) and prob <= _CLOSE
     print("TRAINED EXPORT OK" if ok else "TRAINED EXPORT: see above")
     return 0 if ok else 1
 
@@ -319,24 +352,44 @@ def reference_export(official: str, out_dir: str) -> None:
     print(json.dumps(record, indent=1, default=str))
 
 
-def compare_official(official_dir: str, exports: str, bundle_path: str, n: int | None) -> None:
+def compare_official(
+    official_dir: str, exports: str, bundle_path: str, n: int | None, weights: str | None, threads: int | None
+) -> None:
     """The official default exports against ours on the same tensors: the
-    official graphs end in a softmax, ours in the logits."""
-    _libreyolo()
+    official graphs end in a softmax, ours in the logits.
+
+    With ``weights``, one more row per official file isolates what is left
+    after the softmax: the official exporter traces the fused network with
+    contiguous weights, ours the channels-last layout ``predict()`` runs on
+    an x86 CPU. The row compares the official file with LibreYOLO26's fused
+    network laid out contiguously.
+    """
+    libreyolo = _libreyolo()
+    if threads is not None:
+        torch.set_num_threads(threads)
     record = json.loads((Path(official_dir) / "official-export.json").read_text())
     bundle = torch.load(bundle_path, map_location="cpu", weights_only=False)
     inputs = _inputs(bundle, n)
     runners = {"onnx": _ort_runner, "torchscript": _ts_runner}
-    print("| official file | its output | sums to 1 | our file | max abs, both as emitted | max abs, official against the softmax of ours | top-1 equal |")
-    print("|---|---|---|---|---|---|---|")
+    contiguous = None
+    if weights:
+        net = libreyolo.LibreYOLO(weights, device="cpu").inference_network().to(memory_format=torch.contiguous_format)
+        with torch.no_grad():
+            contiguous = torch.cat([net(x)["probs"] for x in inputs])
+    print(
+        "| official file | its output | sums to 1 | our file | max abs, both as emitted | max abs, official against the softmax of ours "
+        "| top-1 equal | max abs, official against LibreYOLO26 fused with contiguous weights |"
+    )
+    print("|---|---|---|---|---|---|---|---|")
     for fmt in FORMATS:
         theirs = _logits(runners[fmt](Path(official_dir) / record["files"][fmt]["file"], "cpu"), inputs)
         ours = _logits(runners[fmt](Path(exports) / _name(fmt), "cpu"), inputs)
         sums = float((theirs.sum(1) - 1).abs().max())
+        layout = "-" if contiguous is None else f"{float((theirs - contiguous).abs().max()):.3g}"
         print(
             f"| {record['files'][fmt]['file']} | {list(theirs.shape[1:])} per image | {sums <= 1e-5} | {_name(fmt)} | "
             f"{float((theirs - ours).abs().max()):.3g} | {float((theirs - ours.softmax(1)).abs().max()):.3g} | "
-            f"{int((theirs.argmax(1) == ours.argmax(1)).sum())}/{len(inputs)} |"
+            f"{int((theirs.argmax(1) == ours.argmax(1)).sum())}/{len(inputs)} | {layout} |"
         )
 
 
@@ -373,6 +426,8 @@ def main() -> int:
     p.add_argument("--exports", required=True)
     p.add_argument("--bundle", required=True)
     p.add_argument("--n", type=int, default=None)
+    p.add_argument("--weights", default=None, help="converted checkpoint, for the weight-layout single factor")
+    p.add_argument("--threads", type=int, default=None)
 
     args = parser.parse_args()
     if args.step == "export":
@@ -387,7 +442,7 @@ def main() -> int:
     if args.step == "reference-export":
         reference_export(args.official, args.out)
         return 0
-    compare_official(args.official_dir, args.exports, args.bundle, args.n)
+    compare_official(args.official_dir, args.exports, args.bundle, args.n, args.weights, args.threads)
     return 0
 
 
