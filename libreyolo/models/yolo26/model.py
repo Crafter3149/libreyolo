@@ -22,18 +22,20 @@ LibreYOLO publishes no YOLO26 weights. Convert an official checkpoint with
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 from functools import partial
 from itertools import chain
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, Optional, Tuple
 
 import torch
 import torch.nn as nn
 from PIL import Image
 
+from ...data.imagenet import imagenet1k_names
 from ...postprocess.yolo26 import PREDICT_IOU, PREDICT_MASKS, VAL_IOU, MaskRule, postprocess
 from ...preprocess.yolo26 import Letterbox, preprocess_image, preprocess_numpy
-from ...tasks import task_to_suffix
+from ...tasks import normalize_task, task_to_suffix
 from ...training.callbacks import TrainCallbacks
 from ...training.ddp_spawn import ddp_aware
 from ...utils.image_loader import ImageInput
@@ -45,13 +47,49 @@ from .validator import VALIDATORS, YOLO26Validator
 
 _STEM_KEY = "backbone.stem.conv.weight"
 _STAGE1_BLOCK_KEY_RE = re.compile(r"backbone\.stage1\.m\.\d+\.cv1\.conv\.weight")
-_CLASS_OUTPUT_KEY = "head.one_to_one_cls.0.2.weight"
-_PROTO_KEY_PREFIX = "head.proto."
 _UNPUBLISHED_REASON = (
     "Convert an official yolo26 checkpoint with weights/convert_yolo26_weights.py "
     "and load the converted file by path."
 )
 _TRAIN_DEFAULTS = YOLO26Config()
+
+
+@dataclass(frozen=True)
+class TaskInterface:
+    """What the wrapper knows about one task of the family (:data:`TASKS`).
+
+    Attributes:
+        input_size: Side of the square input, at every size.
+        nb_classes: Class count of the official checkpoints.
+        class_key: State-dict tensor with one row per class.
+        marker_keys: State-dict keys every checkpoint of the task holds, with
+            ``class_key``. A checkpoint belongs to the task with the most
+            keys among those it holds all of.
+        official_names: The class names of the official checkpoints, when
+            they are not the COCO names.
+    """
+
+    input_size: int
+    nb_classes: int
+    class_key: str
+    marker_keys: Tuple[str, ...]
+    official_names: Optional[Callable[[], Dict[int, str]]] = None
+
+    def holds(self, weights_dict: dict) -> bool:
+        return all(key in weights_dict for key in (self.class_key, *self.marker_keys))
+
+
+_BOX_OUTPUT_KEY = "head.one_to_one_box.0.2.weight"
+TASKS: Dict[str, TaskInterface] = {
+    "detect": TaskInterface(640, 80, "head.one_to_one_cls.0.2.weight", (_BOX_OUTPUT_KEY,)),
+    "segment": TaskInterface(
+        640, 80, "head.one_to_one_cls.0.2.weight", (_BOX_OUTPUT_KEY, "head.proto.cv1.conv.weight")
+    ),
+    "classify": TaskInterface(
+        224, 1000, "head.linear.weight", ("head.conv.conv.weight", "backbone.psa.cv1.conv.weight"), imagenet1k_names
+    ),
+}
+assert set(TASKS) == set(HEADS)
 
 
 def _weight_name(size: str, task: str) -> str:
@@ -66,7 +104,9 @@ class LibreYOLO26(BaseModel):
         model_path: Path to a converted LibreYOLO26 checkpoint, a state dict,
             or None for a randomly initialized network.
         size: Model size ("n", "s", "m", "l", "x").
-        nb_classes: Number of classes (default: 80).
+        nb_classes: Number of classes (default: that of the task's official
+            checkpoints, 80 for detection and segmentation, 1000 for
+            classification).
         device: Device for inference.
         end2end: Run the one-to-one branch with top-K selection and no NMS
             instead of the default one-to-many branch with NMS. Read at every
@@ -91,17 +131,17 @@ class LibreYOLO26(BaseModel):
     FAMILY = "yolo26"
     FILENAME_PREFIX = "LibreYOLO26"
     WEIGHT_EXT = ".pt"
-    INPUT_SIZES = {size: 640 for size in YOLO26_SIZES}
-    TASK_INPUT_SIZES = dict.fromkeys(HEADS, INPUT_SIZES)
-    SUPPORTED_TASKS = tuple(HEADS)
     DEFAULT_TASK = "detect"
+    INPUT_SIZES = dict.fromkeys(YOLO26_SIZES, TASKS[DEFAULT_TASK].input_size)
+    TASK_INPUT_SIZES = {task: dict.fromkeys(YOLO26_SIZES, spec.input_size) for task, spec in TASKS.items()}
+    SUPPORTED_TASKS = tuple(TASKS)
     TRAIN_CONFIG = YOLO26Config
     RESUME_RESTORES_TRAIN_ARGS = True
     val_preprocessor_class = YOLO26ValPreprocessor
     validator_class = YOLO26Validator
     # P5 maps are concatenated with upsampled ones: sides must be multiples of 32.
     IMGSZ_STRIDE = 32
-    UNPUBLISHED_WEIGHTS = {_weight_name(size, task): _UNPUBLISHED_REASON for size in YOLO26_SIZES for task in HEADS}
+    UNPUBLISHED_WEIGHTS = {_weight_name(size, task): _UNPUBLISHED_REASON for size in YOLO26_SIZES for task in TASKS}
 
     # =====================================================================
     # Registry classmethods
@@ -109,9 +149,7 @@ class LibreYOLO26(BaseModel):
 
     @classmethod
     def can_load(cls, weights_dict: dict) -> bool:
-        return _CLASS_OUTPUT_KEY in weights_dict and any(
-            isinstance(k, str) and k.startswith("head.one_to_one_box.") for k in weights_dict
-        )
+        return cls.detect_checkpoint_task(weights_dict) is not None
 
     @classmethod
     def detect_size(cls, weights_dict: dict) -> Optional[str]:
@@ -128,16 +166,22 @@ class LibreYOLO26(BaseModel):
 
     @classmethod
     def detect_nb_classes(cls, weights_dict: dict) -> Optional[int]:
-        tensor = weights_dict.get(_CLASS_OUTPUT_KEY)
-        return None if tensor is None else int(tensor.shape[0])
+        task = cls.detect_checkpoint_task(weights_dict)
+        return None if task is None else int(weights_dict[TASKS[task].class_key].shape[0])
 
     @classmethod
     def detect_checkpoint_task(cls, weights_dict: dict) -> Optional[str]:
-        """``"segment"`` when the tensors hold the prototype module, ``"detect"`` otherwise."""
-        if not cls.can_load(weights_dict):
+        """The task whose head the tensors hold (:data:`TASKS`), or ``None`` for another family's."""
+        held = [task for task, spec in TASKS.items() if spec.holds(weights_dict)]
+        return max(held, key=lambda task: len(TASKS[task].marker_keys), default=None)
+
+    @classmethod
+    def default_checkpoint_names(cls, nc: int, task: Optional[str] = None) -> Optional[Dict[int, str]]:
+        """The official class names of ``task`` for a checkpoint that carries none."""
+        spec = TASKS.get(task)
+        if spec is None or spec.official_names is None or nc != spec.nb_classes:
             return None
-        segment = any(isinstance(k, str) and k.startswith(_PROTO_KEY_PREFIX) for k in weights_dict)
-        return "segment" if segment else "detect"
+        return spec.official_names()
 
     def _validate_loaded_state_dict_for_task(self, state_dict: dict, checkpoint: dict | None = None) -> None:
         held = self.detect_checkpoint_task(state_dict)
@@ -168,7 +212,7 @@ class LibreYOLO26(BaseModel):
         self,
         model_path=None,
         size: str = "n",
-        nb_classes: int = 80,
+        nb_classes: Optional[int] = None,
         device: str = "auto",
         *,
         end2end: bool = False,
@@ -178,6 +222,10 @@ class LibreYOLO26(BaseModel):
         for name, value in (("end2end", end2end), ("fuse", fuse)):
             if not isinstance(value, bool):
                 raise TypeError(f"{name} must be True or False, got {value!r}")
+        if nb_classes is None:
+            # An unsupported task is refused by the base constructor.
+            task = normalize_task(kwargs.get("task"), default=self.DEFAULT_TASK)
+            nb_classes = TASKS.get(task, TASKS[self.DEFAULT_TASK]).nb_classes
         super().__init__(
             model_path=model_path,
             size=size,

@@ -1,6 +1,7 @@
-"""Convert an official YOLO26 detection or segmentation checkpoint to LibreYOLO format.
+"""Convert an official YOLO26 detection, segmentation or classification checkpoint to LibreYOLO format.
 
-The official ``yolo26{n,s,m,l,x}.pt`` and ``yolo26{n,s,m,l,x}-seg.pt`` files are pickles of Ultralytics model
+The official ``yolo26{n,s,m,l,x}.pt``, ``yolo26{n,s,m,l,x}-seg.pt`` and
+``yolo26{n,s,m,l,x}-cls.pt`` files are pickles of Ultralytics model
 objects, so reading them needs the ``ultralytics`` package, which LibreYOLO
 does not depend on. Conversion is therefore two steps:
 
@@ -16,9 +17,12 @@ does not depend on. Conversion is therefore two steps:
 
        python weights/convert_yolo26_weights.py convert yolo26n-state.pt LibreYOLO26n.pt
 
-The task (detection or segmentation) is read from the tensors and written
-into the checkpoint; name a segmentation result with the ``-seg`` suffix
-(``LibreYOLO26n-seg.pt``). Load the result by path: ``LibreYOLO("LibreYOLO26n.pt")``.
+The task is read from the tensors and written into the checkpoint, with the
+task's input size; name a segmentation result with the ``-seg`` suffix
+(``LibreYOLO26n-seg.pt``) and a classification result with ``-cls``
+(``LibreYOLO26n-cls.pt``). The WordNet ids the official ImageNet classifiers
+name their classes by become the readable ImageNet-1k names, in the same
+order. Load the result by path: ``LibreYOLO("LibreYOLO26n.pt")``.
 """
 
 from __future__ import annotations
@@ -49,7 +53,7 @@ def export_state_dict(official_path: str, output_path: str) -> None:
 def convert(state_path: str, output_path: str) -> dict:
     """Map an exported official state dict to a LibreYOLO26 checkpoint."""
     add_repo_root_to_path()
-    from libreyolo.models.yolo26.convert import convert_upstream, is_upstream_state_dict, upstream_task
+    from libreyolo.models.yolo26.convert import convert_upstream, is_upstream_state_dict, readable_names, upstream_task
     from libreyolo.models.yolo26.model import LibreYOLO26
     from libreyolo.models.yolo26.nn import LibreYOLO26Model
     from libreyolo.utils.serialization import build_class_names
@@ -63,7 +67,9 @@ def convert(state_path: str, output_path: str) -> dict:
         ) from exc
     state_dict = payload.get("state_dict", payload)
     if not is_upstream_state_dict(state_dict):
-        raise SystemExit(f"{state_path} does not hold an official YOLO26 detection or segmentation state dict.")
+        raise SystemExit(
+            f"{state_path} does not hold an official YOLO26 detection, segmentation or classification state dict."
+        )
 
     task = upstream_task(state_dict)
     native = convert_upstream(state_dict)
@@ -76,7 +82,7 @@ def convert(state_path: str, output_path: str) -> dict:
     n_params = sum(p.numel() for p in model.parameters())
     print(f"size={size} nc={nc} task={task}: {len(native)} tensors strict-loaded, {n_params} parameters")
 
-    names = payload.get("names") or build_class_names(nc)
+    names = readable_names(payload.get("names") or build_class_names(nc))
     wrapped = wrap_libreyolo_checkpoint(
         native,
         model_family="yolo26",
@@ -84,7 +90,7 @@ def convert(state_path: str, output_path: str) -> dict:
         nc=nc,
         names=names,
         task=task,
-        imgsz=640,
+        imgsz=LibreYOLO26.TASK_INPUT_SIZES[task][size],
     )
     out = Path(output_path)
     tmp = out.with_suffix(out.suffix + ".tmp")

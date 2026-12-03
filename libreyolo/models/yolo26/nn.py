@@ -1,18 +1,22 @@
-"""YOLO26 network: size table, building blocks, two-branch head per task.
+"""YOLO26 network: size table, building blocks, the head of each task.
 
 The layer graph, the widths, depths and kernels of every size, the attention
-head counts and the parameter layout follow the official YOLO26 detection
-and segmentation models (``yolo26{n,s,m,l,x}.pt``, ``yolo26{n,s,m,l,x}-seg.pt``),
-read from their model definition, module tree and state dicts so that the
-official checkpoints load by renaming keys alone (:mod:`.convert`). The
-forward code is LibreYOLO code written against that layout. The convolution
-block is the YOLO9 :class:`~..yolo9.nn.Conv` (convolution, batch norm with
-eps 1e-3, SiLU), whose parameter names and normalization constants match the
-official ones.
+head counts and the parameter layout follow the official YOLO26 detection,
+segmentation and classification models (``yolo26{n,s,m,l,x}.pt``,
+``yolo26{n,s,m,l,x}-seg.pt``, ``yolo26{n,s,m,l,x}-cls.pt``), read from their
+model definition, module tree and state dicts so that the official
+checkpoints load by renaming keys alone (:mod:`.convert`). The forward code
+is LibreYOLO code written against that layout. The convolution block is the
+YOLO9 :class:`~..yolo9.nn.Conv` (convolution, batch norm, SiLU), whose
+parameter names match the official ones.
 
-The tasks share the backbone, the neck and the box and class towers; the
-segmentation head adds, per branch, a mask-coefficient tower and, once, the
-prototype module (:data:`HEADS`).
+The tasks share the backbone stages (:data:`HEADS`). Detection and
+segmentation continue with SPPF, the neck and the two-branch head, whose box
+and class towers they share; the segmentation head adds, per branch, a
+mask-coefficient tower and, once, the prototype module. Classification has
+neither SPPF nor neck: :class:`ClassifyHead` reads the last backbone map, and
+its batch norms keep torch's constants where the other two tasks use
+eps 1e-3 and momentum 0.03.
 """
 
 from __future__ import annotations
@@ -21,7 +25,7 @@ import copy
 import math
 import platform
 from dataclasses import dataclass
-from typing import Dict, List, Literal, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Literal, Optional, Sequence, Tuple
 
 import torch
 import torch.nn as nn
@@ -75,6 +79,7 @@ STRIDES = (8, 16, 32)
 HEAD_DIM = 64  # channels per attention head
 NUM_MASKS = 32  # mask coefficients per anchor, prototypes per image
 PROTO_BASE = 256  # base width of the prototype module, scaled per size
+CLASSIFY_WIDTH = 1280  # channels the classification head pools, at every size
 
 
 # =============================================================================
@@ -236,9 +241,9 @@ def _upsample(x: Tensor) -> Tensor:
 
 
 class Backbone26(nn.Module):
-    """Strided stem, four C3k2 stages, SPPF and C2PSA; returns P3, P4, P5."""
+    """Strided stem, four C3k2 stages, SPPF (unless ``sppf`` is off) and C2PSA; returns P3, P4, P5."""
 
-    def __init__(self, size: YOLO26Size):
+    def __init__(self, size: YOLO26Size, sppf: bool = True):
         super().__init__()
         c, r = size.channels, size.repeats
         self.stem = Conv(3, c(64), 3, stride=2)
@@ -250,7 +255,7 @@ class Backbone26(nn.Module):
         self.stage3 = C3k2(c(512), c(512), repeats=r(2), inner="c3k")
         self.down4 = Conv(c(512), c(1024), 3, stride=2)
         self.stage4 = C3k2(c(1024), c(1024), repeats=r(2), inner="c3k")
-        self.sppf = SPPF(c(1024))
+        self.sppf = SPPF(c(1024)) if sppf else nn.Identity()
         self.psa = C2PSA(c(1024), repeats=r(2))
         self.out_channels = (c(512), c(512), c(1024))
 
@@ -282,6 +287,17 @@ class Neck26(nn.Module):
         n4 = self.bottom_up_p4(torch.cat((self.down_p3(n3), t4), dim=1))
         n5 = self.bottom_up_p5(torch.cat((self.down_p4(n4), p5), dim=1))
         return n3, n4, n5
+
+
+class LastMap(nn.Module):
+    """Stands where the neck does in a network whose head reads the last backbone map."""
+
+    def __init__(self, backbone_channels: Sequence[int]):
+        super().__init__()
+        self.out_channels = tuple(backbone_channels[-1:])
+
+    def forward(self, p3: Tensor, p4: Tensor, p5: Tensor) -> Tuple[Tensor]:
+        return (p5,)
 
 
 def _box_towers(in_channels: Sequence[int], width: int) -> nn.ModuleList:
@@ -467,6 +483,37 @@ class YOLO26SegHead(YOLO26Head):
         return out["predictions"], out["protos"]
 
 
+class ClassifyHead(nn.Module):
+    """Classification head: a 1x1 convolution to :data:`CLASSIFY_WIDTH` channels,
+    global average pooling, dropout and a linear layer to the classes.
+
+    Forward contract, on ``features`` ending in the last backbone map:
+        * training: ``{"logits": (B, nc)}``.
+        * eval: ``{"probs": (B, nc), "logits": (B, nc)}``, ``probs`` being the
+          softmax of the logits, computed here as the official head computes
+          it: on the network's device, in its dtype.
+    """
+
+    def __init__(self, in_channels: Sequence[int], num_classes: int):
+        super().__init__()
+        self.num_classes = num_classes
+        self.export = False
+        self.conv = Conv(in_channels[-1], CLASSIFY_WIDTH, 1)
+        self.pool = nn.AdaptiveAvgPool2d(1)
+        self.drop = nn.Dropout(p=0.0, inplace=True)
+        self.linear = nn.Linear(CLASSIFY_WIDTH, num_classes)
+
+    def forward(self, features: Sequence[Tensor]) -> Dict[str, Tensor]:
+        logits = self.linear(self.drop(self.pool(self.conv(features[-1])).flatten(1)))
+        if self.training:
+            return {"logits": logits}
+        return {"probs": logits.softmax(1), "logits": logits}
+
+    def export_outputs(self, out: Dict) -> Tensor:
+        """What an exported graph returns: the logits."""
+        return out["logits"]
+
+
 def _detect_head(in_channels: Sequence[int], num_classes: int, size: YOLO26Size) -> YOLO26Head:
     return YOLO26Head(in_channels, num_classes)
 
@@ -475,12 +522,40 @@ def _segment_head(in_channels: Sequence[int], num_classes: int, size: YOLO26Size
     return YOLO26SegHead(in_channels, num_classes, size.channels(PROTO_BASE))
 
 
-# The head of each task; the backbone and neck are shared.
-HEADS = {"detect": _detect_head, "segment": _segment_head}
+def _classify_head(in_channels: Sequence[int], num_classes: int, size: YOLO26Size) -> ClassifyHead:
+    return ClassifyHead(in_channels, num_classes)
+
+
+@dataclass(frozen=True)
+class TaskNetwork:
+    """The network of one task after the backbone stages every task shares.
+
+    Attributes:
+        head: Builds the head from the channels of the maps it reads, the
+            class count and the size.
+        pyramid: The backbone ends in SPPF and C2PSA and the neck hands the
+            head P3, P4 and P5. Without it there is no SPPF and no neck, and
+            the head reads the last backbone map.
+        bn_eps: ``eps`` of every batch norm.
+        bn_momentum: ``momentum`` of every batch norm.
+    """
+
+    head: Callable[[Sequence[int], int, YOLO26Size], nn.Module]
+    pyramid: bool = True
+    bn_eps: float = 1e-3
+    bn_momentum: float = 0.03
+
+
+# The head of each task, and what its network has between the backbone stages and it.
+HEADS = {
+    "detect": TaskNetwork(_detect_head),
+    "segment": TaskNetwork(_segment_head),
+    "classify": TaskNetwork(_classify_head, pyramid=False, bn_eps=1e-5, bn_momentum=0.1),
+}
 
 
 class LibreYOLO26Model(nn.Module):
-    """YOLO26 backbone, neck and the two-branch head of one task, for one size of the table."""
+    """The YOLO26 network of one task (:data:`HEADS`), for one size of the table."""
 
     def __init__(self, size: str = "n", nb_classes: int = 80, task: str = "detect"):
         super().__init__()
@@ -491,18 +566,20 @@ class LibreYOLO26Model(nn.Module):
         self.size = size
         self.nc = nb_classes
         self.task = task
-        spec = YOLO26_SIZES[size]
-        self.backbone = Backbone26(spec)
-        self.neck = Neck26(spec)
-        self.head = HEADS[task](self.neck.out_channels, nb_classes, spec)
+        spec, network = YOLO26_SIZES[size], HEADS[task]
+        self.backbone = Backbone26(spec, sppf=network.pyramid)
+        self.neck = Neck26(spec) if network.pyramid else LastMap(self.backbone.out_channels)
+        self.head = network.head(self.neck.out_channels, nb_classes, spec)
+        for module in self.modules():
+            if isinstance(module, nn.BatchNorm2d):
+                module.eps, module.momentum = network.bn_eps, network.bn_momentum
 
-    def forward(self, x: Tensor, end2end: bool = False):
-        """Training: the head's raw dict. Eval: the head's output dict
-        (``"predictions"``, ``"raw_outputs"``, and ``"protos"`` for
-        segmentation) of the one-to-many branch, or of the one-to-one branch
-        with ``end2end``; with ``head.export`` set, :meth:`YOLO26Head.export_outputs`
-        of it."""
-        out = self.head(self.neck(*self.backbone(x)), end2end=end2end)
+    def forward(self, x: Tensor, **head_options):
+        """The head's output dict on the maps its task reads; ``head_options``
+        go to the head (the two-branch heads take ``end2end``: the one-to-one
+        branch instead of the one-to-many). With ``head.export`` set in eval
+        mode, the head's ``export_outputs`` of that dict."""
+        out = self.head(self.neck(*self.backbone(x)), **head_options)
         if not self.training and self.head.export:
             return self.head.export_outputs(out)
         return out
@@ -555,10 +632,13 @@ def fused_network(model: LibreYOLO26Model) -> LibreYOLO26Model:
 
 
 __all__ = [
+    "CLASSIFY_WIDTH",
     "HEADS",
     "NUM_MASKS",
     "YOLO26_SIZES",
     "YOLO26Size",
+    "ClassifyHead",
+    "TaskNetwork",
     "YOLO26Head",
     "YOLO26SegHead",
     "Proto26",
