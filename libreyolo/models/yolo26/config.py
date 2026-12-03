@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Optional
 
 from ...training.config import TrainConfig
 
@@ -22,6 +23,8 @@ class YOLO26Config(TrainConfig):
     where it has the knob; ``no_aug_epochs`` is the official ``close_mosaic``.
     Segmentation trains with the same defaults; its masks follow the official
     ``overlap_mask=True`` and ``mask_ratio=4``, which are fixed.
+    Classification trains with :class:`YOLO26ClassifyConfig`; ``dropout`` is
+    the dropout probability of its head.
     """
 
     size: str = "n"
@@ -41,6 +44,7 @@ class YOLO26Config(TrainConfig):
     box: float = 7.5
     cls: float = 0.5
     dfl: float = 1.5
+    dropout: float = 0.0
     ema_decay: float = 0.9999
     # Augmentation
     no_aug_epochs: int = 10
@@ -58,4 +62,27 @@ class YOLO26Config(TrainConfig):
     name: str = "yolo26_exp"
 
 
-__all__ = ["YOLO26Config"]
+@dataclass(kw_only=True)
+class YOLO26ClassifyConfig(YOLO26Config):
+    """YOLO26 classification training configuration: the official defaults.
+
+    The official classification trainer runs the loop of the detection one,
+    so the optimizer, schedule, warmup, accumulation and EMA fields keep the
+    :class:`YOLO26Config` values and meanings. What differs is the input and
+    its augmentation, from LibreYOLO's classification pipeline at the
+    official strengths: a random resized crop over ``scale`` of the image
+    area (the official ``scale=0.5``), a horizontal flip, RandAugment and
+    random erasing. The official pipeline keeps them on for the whole run,
+    so no epoch closes them (``no_aug_epochs=0``). The detection loss and
+    mosaic fields are not read.
+    """
+
+    imgsz: int = 224
+    scale: tuple[float, float] = (0.5, 1.0)
+    flip_prob: float = 0.5
+    auto_augment: Optional[str] = "randaugment"
+    erasing: float = 0.4
+    no_aug_epochs: int = 0
+
+
+__all__ = ["YOLO26ClassifyConfig", "YOLO26Config"]

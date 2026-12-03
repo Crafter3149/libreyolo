@@ -3,8 +3,8 @@
 PR-gate safe: no real weights, no network. Numerical parity against the
 official ``yolo26{n,s,m,l,x}-cls.pt`` is ``weights/parity_yolo26_classify.py``;
 these tests pin the layout those checkpoints need, the key mapping, the
-factory, the input and output of ``predict()`` and the labels and scores
-of ``val()``.
+factory, the input and output of ``predict()``, the labels and scores of
+``val()`` and the loss and entry point of ``train()``.
 """
 
 from __future__ import annotations
@@ -27,7 +27,11 @@ from libreyolo.models.yolo26.convert import (
     upstream_task,
     upstream_to_native_key,
 )
+from libreyolo.models.yolo26.config import YOLO26ClassifyConfig, YOLO26Config
+from libreyolo.models.yolo26.loss import YOLO26ClassifyLoss
 from libreyolo.models.yolo26.nn import CLASSIFY_WIDTH, YOLO26_SIZES, LibreYOLO26Model, fused_network
+from libreyolo.models.yolo26.optim import build_optimizer, choose_optimizer
+from libreyolo.models.yolo26.trainer import YOLO26ClassifyTrainer
 from libreyolo.utils.serialization import wrap_libreyolo_checkpoint
 
 pytestmark = [pytest.mark.unit, pytest.mark.yolo26]
@@ -427,3 +431,101 @@ def test_val_reads_the_images_through_the_declared_eval_settings(tmp_path, monke
 def test_rect_is_refused_in_val(tmp_path, rect):
     with pytest.raises(ValueError, match="rect is an option of the YOLO26 detection head"):
         _random_model().val(data=str(tmp_path), rect=rect)
+
+
+# =============================================================================
+# train(): cross-entropy on the YOLO26 step
+# =============================================================================
+
+
+def test_the_loss_is_the_mean_cross_entropy_of_the_batch():
+    logits = torch.tensor([[2.0, 0.0, -1.0], [0.5, 0.5, 0.5]], requires_grad=True)
+    targets = torch.tensor([0, 2])
+    out = YOLO26ClassifyLoss()({"logits": logits}, targets)
+    expected = -(logits.log_softmax(1)[0, 0] + logits.log_softmax(1)[1, 2]) / 2
+    torch.testing.assert_close(out["total_loss"], expected)
+    assert out["loss"].item() == pytest.approx(expected.item()) and not out["loss"].requires_grad
+    # Twice the batch, the same loss: it is a mean, not the detection loss's sum over images.
+    doubled = YOLO26ClassifyLoss()({"logits": logits.repeat(2, 1)}, targets.repeat(2))
+    torch.testing.assert_close(doubled["total_loss"], expected)
+
+
+def test_class_weights_give_the_weighted_mean():
+    logits = torch.tensor([[2.0, 0.0], [0.0, 1.0]])
+    targets = torch.tensor([0, 1])
+    weights = torch.tensor([3.0, 1.0])
+    out = YOLO26ClassifyLoss()({"logits": logits}, targets, weights)
+    per_image = -logits.log_softmax(1)[[0, 1], targets]
+    torch.testing.assert_close(out["total_loss"], (per_image * weights).sum() / weights.sum())
+
+
+def test_class_probability_targets_are_accepted():
+    logits = torch.tensor([[2.0, 0.0, -1.0]])
+    soft = torch.tensor([[0.7, 0.3, 0.0]])
+    out = YOLO26ClassifyLoss()({"logits": logits}, soft)
+    torch.testing.assert_close(out["total_loss"], -(soft * logits.log_softmax(1)).sum())
+
+
+def test_the_classification_config_carries_the_official_defaults():
+    config = YOLO26ClassifyConfig()
+    assert (config.imgsz, config.scale, config.flip_prob) == (224, (0.5, 1.0), 0.5)
+    assert (config.auto_augment, config.erasing, config.no_aug_epochs, config.dropout) == ("randaugment", 0.4, 0, 0.0)
+    # The step is the detection one.
+    base = YOLO26Config()
+    step = ("optimizer", "lr0", "lrf", "momentum", "weight_decay", "warmup_epochs", "warmup_bias_lr", "nbs", "clip_max_norm", "ema_decay")
+    assert all(getattr(config, name) == getattr(base, name) for name in step)
+
+
+def test_musgd_has_no_boosted_group_without_class_towers():
+    model = LibreYOLO26Model("n", nb_classes=4, task="classify")
+    optimizer = build_optimizer(model, choose_optimizer("musgd", 0.01, 0.9, num_classes=4, iterations=1), 5e-4)
+    boosted = [g for g in optimizer.param_groups if g["lr"] != 0.01]
+    assert all(not g["params"] for g in boosted)
+    assert sum(len(g["params"]) for g in optimizer.param_groups) == len(list(model.parameters()))
+
+
+def test_train_writes_a_checkpoint_that_reloads_validates_predicts_and_resumes(tmp_path):
+    torch.manual_seed(0)
+    data = _folder_dataset(tmp_path / "data", ["ok", "scratch", "dent"], per_class=4)
+    run = {"project": str(tmp_path / "runs"), "name": "run", "workers": 0, "device": "cpu"}
+    model = LibreYOLO26(size="n", device="cpu", task="classify")
+    results = model.train(data=data, epochs=1, batch=4, imgsz=64, dropout=0.2, exist_ok=True, **run)
+    assert len(results["epoch_losses"]) == 1 and np.isfinite(results["epoch_losses"][0])
+    assert results["epoch_loss_items"][0].keys() == {"loss"}
+    last = tmp_path / "runs" / "run" / "weights" / "last.pt"
+    checkpoint = torch.load(last, map_location="cpu", weights_only=False)
+    assert (checkpoint["model_family"], checkpoint["task"], checkpoint["epoch"]) == ("yolo26", "classify", 0)
+    assert checkpoint["nc"] == 3 and checkpoint["names"] == {0: "dent", 1: "ok", 2: "scratch"}
+    assert checkpoint["config"]["optimizer"] == "adamw"  # what "auto" chose, so a resume rebuilds it
+    assert checkpoint["model"]["head.linear.weight"].shape == (3, 1280)
+
+    trained = LibreYOLO26(str(last), size="n", device="cpu", task="classify")
+    assert trained.nb_classes == 3 and trained.names == {0: "dent", 1: "ok", 2: "scratch"}
+    trained.model.load_state_dict(checkpoint["model"], strict=True)
+    assert trained.predict(Image.new("RGB", (128, 96))).probs.data.shape == (3,)
+    metrics = trained.val(data=data, batch=4, workers=0, device="cpu", project=str(tmp_path / "val"), plots=False)
+    assert 0.0 <= metrics["metrics/accuracy_top1"] <= 1.0
+
+    resumed = trained.train(resume=True, epochs=2, workers=0, device="cpu")
+    assert len(resumed["epoch_losses"]) == 1
+    assert torch.load(last, map_location="cpu", weights_only=False)["epoch"] == 1
+
+
+def test_training_draws_the_images_without_imagenet_normalization(tmp_path, monkeypatch):
+    data = _folder_dataset(tmp_path / "data", ["a", "b"], per_class=4)
+    model = LibreYOLO26(size="n", device="cpu", task="classify")
+    seen = []
+    forward = YOLO26ClassifyTrainer.on_forward
+
+    def recording(self, imgs, targets, polygons=None):
+        seen.append((float(imgs.min()), float(imgs.max()), self.model.head.drop.p))
+        return forward(self, imgs, targets, polygons)
+
+    monkeypatch.setattr(YOLO26ClassifyTrainer, "on_forward", recording)
+    model.train(
+        data=data, epochs=1, batch=4, imgsz=64, dropout=0.3, auto_augment=None, erasing=0.0, amp=False,
+        project=str(tmp_path / "runs"), name="run", workers=0, device="cpu", exist_ok=True,
+    )
+    # 0-1 pixels, as the model predicts on; ImageNet statistics would reach below 0 and above 1.
+    assert seen and all(low >= 0.0 and high <= 1.0 for low, high, _ in seen)
+    assert {p for _, _, p in seen} == {0.3}

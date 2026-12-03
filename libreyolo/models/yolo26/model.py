@@ -528,7 +528,7 @@ class LibreYOLO26(BaseModel):
         *,
         epochs: int = _TRAIN_DEFAULTS.epochs,
         batch: int = _TRAIN_DEFAULTS.batch,
-        imgsz: int = _TRAIN_DEFAULTS.imgsz,
+        imgsz: Optional[int] = None,
         lr0: float = _TRAIN_DEFAULTS.lr0,
         optimizer: str = _TRAIN_DEFAULTS.optimizer,
         device: str = "",
@@ -546,25 +546,38 @@ class LibreYOLO26(BaseModel):
         loggers=None,
         **kwargs,
     ) -> dict:
-        """Train YOLO26 detection or segmentation (the model's task) on a dataset.
+        """Train the model's task (detection, segmentation or classification) on a dataset.
 
-        Trains both head branches with the official YOLO26 loss of the task
-        (segmentation: mask-aware assignment, instance mask and semantic
-        terms), label assignment and progressive branch weighting, and its optimizer
+        Every task trains with the official YOLO26 step: its optimizer
         (``optimizer="auto"``: MuSGD for runs over 10000 nominal steps, else
         AdamW), warmup, per-epoch learning-rate decay, gradient accumulation
         to ``nbs=64``, gradient clipping and EMA. Further options are the
         :class:`~.config.YOLO26Config` fields (``lrf``, ``momentum``,
         ``weight_decay``, ``warmup_epochs``, ``warmup_bias_lr``,
-        ``warmup_momentum``, ``cos_lr``, ``box``, ``cls``, ``dfl``,
-        augmentation strengths). Images and augmentation come from
+        ``warmup_momentum``, ``cos_lr``, and per task the loss gains and
+        augmentation strengths).
+
+        Detection and segmentation train both head branches with the
+        official YOLO26 loss of the task (segmentation: mask-aware
+        assignment, instance mask and semantic terms), label assignment and
+        progressive branch weighting. Images and augmentation come from
         LibreYOLO's YOLO9 pipeline.
 
+        Classification trains with the cross-entropy of the batch, on
+        LibreYOLO's folder-per-class pipeline at the official augmentation
+        strengths (:class:`~.config.YOLO26ClassifyConfig`: ``scale``,
+        ``flip_prob``, ``auto_augment``, ``erasing``; ``dropout`` for the
+        head, ``cls_pw`` for class weights). The head is rebuilt for the
+        dataset's classes.
+
         Args:
-            data: Path to the dataset YAML.
+            data: Path to the dataset YAML; for classification the dataset
+                root holding ``train/`` and ``val/`` with one folder per
+                class, or a known dataset name.
             epochs: Number of epochs.
             batch: Global batch size.
-            imgsz: Square training size, a multiple of 32.
+            imgsz: Square training size, a multiple of 32 (default: the
+                task's input size, 640 or 224).
             lr0: Initial learning rate (replaced by the ``auto`` choice).
             optimizer: ``auto``, ``MuSGD``, ``SGD``, ``AdamW``, ``Adam``,
                 ``Adamax``, ``NAdam``, ``RAdam`` or ``RMSprop``.
@@ -587,10 +600,9 @@ class LibreYOLO26(BaseModel):
 
         Returns:
             Training results dict with final_loss, best_mAP50, best_mAP50_95, etc.
+            For classification the best scores are the top-1 accuracy.
         """
-        from libreyolo.data import load_data_config
-
-        from .trainer import YOLO26Trainer
+        from .trainer import TRAINERS
 
         if not isinstance(pretrained, bool):
             raise TypeError(f"pretrained must be True or False, got {pretrained!r}")
@@ -605,29 +617,14 @@ class LibreYOLO26(BaseModel):
             if str(device).lower() not in ("cpu", "mps") and torch.cuda.is_available():
                 torch.cuda.manual_seed_all(seed)
         resume_path = self._resume_checkpoint(resume) if resume else None
-        try:
-            data_config = load_data_config(
-                data,
-                autodownload=True,
-                allow_scripts=allow_download_scripts,
-                single_cls=bool(kwargs.get("single_cls", False)),
-            )
-            data = data_config.get("yaml_file", data)
-        except Exception as e:
-            raise FileNotFoundError(f"Failed to load dataset config '{data}': {e}") from e
-
-        yaml_nc = data_config.get("nc")
-        yaml_names = data_config.get("names")
-        if yaml_nc is None and yaml_names is not None:
-            yaml_nc = len(yaml_names)
-        if yaml_nc is not None and int(yaml_nc) != self.nb_classes:
-            self._rebuild_for_new_classes(int(yaml_nc))
-        if yaml_names is not None:
-            if isinstance(yaml_names, list):
-                yaml_names = dict(enumerate(yaml_names))
-            self.names = self._sanitize_names(yaml_names, self.nb_classes)
-
-        trainer = YOLO26Trainer(
+        trainer_class = TRAINERS[self.task]
+        data = trainer_class.prepare_data(
+            self,
+            data,
+            allow_download_scripts=allow_download_scripts,
+            single_cls=bool(kwargs.get("single_cls", False)),
+        )
+        trainer = trainer_class(
             model=self.model,
             wrapper_model=self,
             size=self.size,
@@ -635,7 +632,7 @@ class LibreYOLO26(BaseModel):
             data=data,
             epochs=epochs,
             batch=batch,
-            imgsz=imgsz,
+            imgsz=TASKS[self.task].input_size if imgsz is None else imgsz,
             lr0=lr0,
             optimizer=optimizer.lower(),
             device=device if device else "auto",

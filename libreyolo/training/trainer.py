@@ -1189,6 +1189,15 @@ class BaseTrainer(ABC):
             return float(override)
         return getattr(wrapper, "crop_pct", None) or DEFAULT_CROP_PCT
 
+    @staticmethod
+    def _classify_normalization(wrapper) -> Dict[str, Any]:
+        """The normalization of the training images: the ``norm_mean`` and
+        ``norm_std`` a family declares for its eval transform, so it trains
+        on the values it predicts on. A family that declares none keeps the
+        ImageNet statistics."""
+        declared = {"mean": getattr(wrapper, "norm_mean", None), "std": getattr(wrapper, "norm_std", None)}
+        return {key: value for key, value in declared.items() if value is not None}
+
     def _setup_classify_data(self):
         """Build the classification train dataloader from an ImageFolder root.
 
@@ -1238,6 +1247,7 @@ class BaseTrainer(ABC):
             transform_kwargs={
                 "crop_pct": self._effective_crop_pct(wrapper),
                 "interpolation": getattr(wrapper, "interpolation", "bilinear"),
+                **self._classify_normalization(wrapper),
                 **aug.transform_kwargs(),
             },
         )
