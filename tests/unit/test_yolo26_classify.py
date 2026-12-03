@@ -532,6 +532,32 @@ def test_training_draws_the_images_without_imagenet_normalization(tmp_path, monk
     assert {p for _, _, p in seen} == {0.3}
 
 
+def test_the_default_train_transform_is_the_official_one(tmp_path, monkeypatch):
+    data = _folder_dataset(tmp_path / "data", ["a", "b"], per_class=4)
+    seen = []
+    forward = YOLO26ClassifyTrainer.on_forward
+
+    def recording(self, imgs, targets, polygons=None):
+        seen.append([str(step) for step in self.train_loader.dataset.transform.transforms])
+        return forward(self, imgs, targets, polygons)
+
+    monkeypatch.setattr(YOLO26ClassifyTrainer, "on_forward", recording)
+    LibreYOLO26(size="n", device="cpu", task="classify").train(
+        data=data, epochs=1, batch=4, amp=False, project=str(tmp_path / "runs"), name="run", workers=0, device="cpu", exist_ok=True
+    )
+    # What the official trainer builds at its defaults, as torchvision prints it.
+    assert seen[0] == [
+        "RandomResizedCrop(size=(224, 224), scale=(0.5, 1.0), ratio=(0.75, 1.3333), interpolation=bilinear, antialias=True)",
+        "RandomHorizontalFlip(p=0.5)",
+        "RandAugment(num_ops=2, magnitude=9, num_magnitude_bins=31, interpolation=InterpolationMode.BILINEAR, fill=None)",
+        "ToTensor()",
+        "Normalize(mean=(0.0, 0.0, 0.0), std=(1.0, 1.0, 1.0))",
+        "RandomErasing(p=0.4, scale=(0.02, 0.33), ratio=(0.3, 3.3), value=0, inplace=True)",
+    ]
+    # No epoch switches the augmentation off.
+    assert seen[-1] == seen[0]
+
+
 # =============================================================================
 # export(): the logits; the backend takes the softmax on the model's crop
 # =============================================================================

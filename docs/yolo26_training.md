@@ -158,6 +158,10 @@ unchanged. These rows replace the others:
 The batch norms of the classification network use eps 1e-5 and momentum 0.1;
 the detection and segmentation networks use 1e-3 and 0.03.
 
+For every task the EMA interpolates as `d * ema + (1 - d) * model`
+(`libreyolo/training/ema.py`); the official one as
+`ema + (1 - d) * (model - ema)`. The two forms round differently in float32.
+
 ### Differences from the official classification pipeline
 
 LibreYOLO's classification data pipeline (`libreyolo/data/classify_dataset.py`,
