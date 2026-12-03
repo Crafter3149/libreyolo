@@ -707,12 +707,13 @@ class BaseBackend(ABC):
         self.norm_std = tuple(norm_std or legacy.get("norm_std", _IMAGENET_STD))
         self.resize_mode = resize_mode or legacy.get("resize_mode", "center_crop")
         self.letterbox_pad = _validate_letterbox_pad(letterbox_pad)
-        # A YOLO26 export holds one head branch and expects one canvas policy.
+        # A YOLO26 detection or segmentation export holds one head branch and
+        # expects one canvas policy; a classification export has neither.
         self.yolo26 = None
         if model_family == "yolo26":
             from ..models.yolo26.export import read_runtime
 
-            self.yolo26 = read_runtime(end2end, canvas, stride)
+            self.yolo26 = read_runtime(end2end, canvas, stride, task=self.task)
         # Set by backends that load a model with NMS baked into the graph; such
         # models emit final (1, max_det, 6) detections instead of raw tensors.
         if not hasattr(self, "embedded_nms"):
@@ -5036,12 +5037,14 @@ class BaseBackend(ABC):
 
             from ..models.yolo26.validator import VALIDATORS
 
-            # The task's validator; the official batches, each on its own
-            # canvas, when the export takes any stride-multiple canvas; the
-            # imgsz square otherwise.
-            validator_cls = partial(
-                VALIDATORS[self.task], rect=self.yolo26.canvas == "stride"
-            )
+            # The task's validator. For a detection head: the official
+            # batches, each on its own canvas, when the export takes any
+            # stride-multiple canvas; the imgsz square otherwise.
+            validator_cls = VALIDATORS[self.task]
+            if self.yolo26 is not None:
+                validator_cls = partial(
+                    validator_cls, rect=self.yolo26.canvas == "stride"
+                )
         elif self.task == "classify":
             validator_cls = ClassifyValidator
         elif self.task == "embed":

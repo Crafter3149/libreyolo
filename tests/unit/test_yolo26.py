@@ -260,8 +260,10 @@ def test_missing_weights_point_to_the_converter():
 
 def test_port_constants_are_declared_on_the_class():
     assert LibreYOLO26.__dict__["WEIGHT_EXT"] == ".pt"
-    assert LibreYOLO26.__dict__["SUPPORTED_TASKS"] == ("detect", "segment")
-    assert LibreYOLO26.__dict__["TASK_INPUT_SIZES"] == {task: {s: 640 for s in YOLO26_SIZES} for task in TASKS}
+    assert LibreYOLO26.__dict__["SUPPORTED_TASKS"][:2] == ("detect", "segment")
+    assert {task: LibreYOLO26.__dict__["TASK_INPUT_SIZES"][task] for task in TASKS} == {
+        task: {s: 640 for s in YOLO26_SIZES} for task in TASKS
+    }
 
 
 # =============================================================================

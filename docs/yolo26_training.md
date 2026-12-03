@@ -1,11 +1,13 @@
 # YOLO26 training
 
-`LibreYOLO26(...).train(data=...)` trains YOLO26 detection, or instance
-segmentation for a `task="segment"` model, with the training step of the
-official YOLO26 models (ultralytics 8.4.222): the same loss, label assignment,
-branch weighting, optimizer, schedule and defaults. Images and augmentation
-come from LibreYOLO's YOLO9 pipeline, which differs from the official one in
-the ways listed below.
+`LibreYOLO26(...).train(data=...)` trains YOLO26 detection, instance
+segmentation for a `task="segment"` model, or classification for a
+`task="classify"` model, with the training step of the official YOLO26
+models (ultralytics 8.4.222): the same loss, label assignment, branch
+weighting, optimizer, schedule and defaults. Images and augmentation come
+from LibreYOLO's pipelines (YOLO9 for detection and segmentation, the
+folder-per-class one for classification), which differ from the official
+ones in the ways listed below. Classification has [its own section](#classification).
 
 ```python
 from libreyolo import LibreYOLO, LibreYOLO26
@@ -15,6 +17,9 @@ model.train(data="coco128.yaml", epochs=100, batch=16, imgsz=640)
 
 seg = LibreYOLO("LibreYOLO26n-seg.pt")  # the segment task, read from the checkpoint
 seg.train(data="coco128-seg.yaml", epochs=100, batch=16, imgsz=640)  # polygon labels
+
+cls = LibreYOLO("LibreYOLO26n-cls.pt")  # the classify task, read from the checkpoint
+cls.train(data="path/to/dataset", epochs=100, batch=16)  # train/ and val/, one folder per class
 ```
 
 ## What a training step does
@@ -129,6 +134,90 @@ unless it says otherwise.
   another order of random draws; HSV, image load, loader and determinism are
   as for detection.
 
+## Classification
+
+`train()` on a `task="classify"` model takes a dataset root with `train/` and
+`val/`, one folder per class. The head's linear layer is rebuilt for the
+dataset's classes and the class names are the folder names. The input size
+defaults to 224.
+
+### What a classification training step does
+
+The official classification trainer runs the loop of the detection one, so
+the rows **Optimizer**, **Schedule** and **Step** of the first table apply
+unchanged. These rows replace the others:
+
+| Part | Behaviour | Code |
+|---|---|---|
+| Loss | The cross-entropy of the batch, averaged over its images (the detection loss is a sum over images); with `cls_pw > 0` the weighted mean over per-class weights `count^-cls_pw`, normalized to mean 1 | `models/yolo26/loss.py` `YOLO26ClassifyLoss` |
+| Head | `dropout` sets the dropout probability before the linear layer (default 0) | `YOLO26ClassifyTrainer` |
+| Input | RGB 0-1 without mean or standard-deviation normalization, as the model predicts on | `preprocess/yolo26.py` `CenterCrop` |
+| Augmentation | A random crop of 50 % to 100 % of the image area (aspect 3/4 to 4/3) resized to `imgsz`, a horizontal flip (0.5), RandAugment, random erasing (0.4), for the whole run (`no_aug_epochs=0`) | `models/yolo26/config.py` `YOLO26ClassifyConfig` |
+| Validation | Every epoch, top-1 and top-5 accuracy on the EMA weights, each image through the eval transform (shorter side to `imgsz`, center crop); `best.pt` by the mean of top-1 and top-5 | `YOLO26ClassifyValidator` |
+
+The batch norms of the classification network use eps 1e-5 and momentum 0.1;
+the detection and segmentation networks use 1e-3 and 0.03.
+
+For every task the EMA interpolates as `d * ema + (1 - d) * model`
+(`libreyolo/training/ema.py`); the official one as
+`ema + (1 - d) * (model - ema)`. The two forms round differently in float32.
+
+### Differences from the official classification pipeline
+
+LibreYOLO's classification data pipeline (`libreyolo/data/classify_dataset.py`,
+`libreyolo/data/augment/classify.py`, `libreyolo/training/trainer.py`
+`_setup_classify_data`) against the official one
+(`ultralytics/data/dataset.py` `ClassificationDataset`,
+`ultralytics/data/augment.py` `classify_augmentations`,
+`ultralytics/data/build.py`, `ultralytics/models/yolo/classify/train.py`).
+The transform classes, their order and their default strengths are the same
+on both sides.
+
+- **Image load**: Pillow, without EXIF rotation (`classify_dataset.py:231`,
+  torchvision's `ImageFolder` loader); official OpenCV decode with the EXIF
+  orientation applied (`dataset.py:1367-1373`, `utils/patches.py:23-70`). An
+  image that carries an orientation tag reaches the network rotated here.
+- **Image list**: every file `ImageFolder` accepts; the official dataset
+  verifies each image first, drops unreadable ones and writes a
+  `<split>.cache` file next to the split (`dataset.py:1421-1460`).
+- **Class order**: the sorted folder names of `train/`, and `val/` must hold
+  the same folders (`trainer.py` `_setup_classify_data`,
+  `classify_dataset.py:233-256`); the official dataset aligns each split's
+  folders to the model's class names by name and drops folders the model
+  lacks (`dataset.py:1294-1310`).
+- **Colour jitter**: none; with `auto_augment` off the official pipeline
+  adds `ColorJitter` from `hsv_h`, `hsv_s` and `hsv_v` (`augment.py:3061-3062`).
+- **Random erasing at 0**: no transform (`classify.py:293-294`); the
+  official pipeline keeps `RandomErasing(p=0)`, which changes nothing but
+  draws one random number per image (`augment.py:3067`).
+- **Batch mixing**: `mixup` and `cutmix` mix batches into soft labels
+  (off by default, `classify.py` `ClassifyBatchMixer`); the official
+  classification trainer has none.
+- **Loader**: the last partial batch is dropped (`trainer.py:1310`), the
+  shuffle draws from torch's global generator and workers are re-created
+  each epoch; the official loader keeps the last batch, shuffles from its
+  own seeded generator and keeps its workers (`build.py:354-420`). An epoch
+  here has `floor(images / batch)` batches, there `ceil(images / batch)`,
+  which also moves the end of the warmup by that many batches.
+- **Validation batches**: `batch` images in dataset order; official
+  `2 * batch`, shuffled (`engine/trainer.py:321`, `build.py:358`). Both
+  validate in half precision when AMP is on.
+- **Validation split**: `val/` is required; the official trainer also
+  accepts `validation/` or `valid/` and falls back to `test/`
+  (`data/utils.py:909-926`).
+- **Class weights**: `cls_pw > 0` needs images in every class
+  (`trainer.py:1259-1260`); the official trainer gives a class without
+  images the mean weight (`engine/trainer.py:1003-1007`).
+- **New head**: the network is rebuilt for the dataset's class count and
+  every tensor of the same shape is copied back
+  (`models/base/model.py` `_rebuild_for_new_classes`); the official trainer
+  replaces the linear layer alone (`nn/tasks.py:923-929`). The
+  layers are the same, the random draw of the new layer is not.
+- **Determinism**: the official default `deterministic=True` is not set.
+- **Not implemented**: `fraction`, `cache`, tiled classification (`tile`),
+  the time budget (`time`), NaN recovery from `last.pt`, out-of-memory batch
+  halving, and the CUDA-graph and `compile` paths.
+
 ## Verification
 
 ```bash
@@ -144,4 +233,10 @@ python weights/parity_yolo26_train.py step-reference --official yolo26n-seg.pt -
 python weights/parity_yolo26_train.py step-compare --bundle step-seg-n.pt --weights LibreYOLO26n-seg.pt
 # fine-tuning runs of both, one evaluator; checkpoint, resume and scratch lifecycle
 python weights/train_yolo26_e2e.py --help
+# classification: loss, gradients and running statistics; optimizer steps; fine-tuning runs and lifecycle
+python weights/parity_yolo26_classify_train.py loss-reference --official yolo26n-cls.pt --coco <coco> --out loss-cls-n.pt  # with ultralytics
+python weights/parity_yolo26_classify_train.py loss-compare --bundle loss-cls-n.pt --weights LibreYOLO26n-cls.pt
+python weights/parity_yolo26_classify_train.py step-reference --official yolo26n-cls.pt --coco <coco> --data <1000-class folder dataset> --out step-cls-n.pt
+python weights/parity_yolo26_classify_train.py step-compare --bundle step-cls-n.pt --weights LibreYOLO26n-cls.pt --data <1000-class folder dataset>
+python weights/train_yolo26_classify_e2e.py --help
 ```

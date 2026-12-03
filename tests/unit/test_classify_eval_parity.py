@@ -40,6 +40,7 @@ FAMILIES = {
     "pe": ("LibrePE", "b16", "bare"),
     "dinov2": ("LibreDINOv2", "s", "bare"),
     "vjepa2": ("LibreVJEPA2", "l256", "bare"),
+    "yolo26": ("LibreYOLO26", "n", "real"),
 }
 
 # Odd, non-square size so resize, crop and squash all matter.
@@ -67,7 +68,8 @@ def _model(family):
         name, size, build = FAMILIES[family]
         cls = _cls(family)
         if build == "real":
-            model = cls(size=size, nb_classes=3, device="cpu")
+            # A multi-task family builds its classifier only when asked for it.
+            model = cls(size=size, nb_classes=3, device="cpu", task="classify")
         else:
             model = cls.__new__(cls)
             model.size = size

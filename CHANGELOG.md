@@ -17,6 +17,9 @@ before 1.4.0 are documented in the
 - **YOLO26 instance segmentation: `task="segment"` on `LibreYOLO26`, sizes n/s/m/l/x.**
   The official YOLO26 mask head (per-branch mask-coefficient towers and 32 prototypes at a quarter of the input) on the detection network. `predict()`, `val()`, `train()` and `export()` (ONNX, TorchScript) run as for detection, with masks produced, cropped and thresholded as the official predictor and validator do. Converted checkpoints are named `LibreYOLO26{size}-seg.pt`; the training data differences from the official pipeline are listed in `docs/yolo26_training.md`.
 
+- **YOLO26 image classification: `task="classify"` on `LibreYOLO26`, sizes n/s/m/l/x at 224.**
+  The official YOLO26 classification network: the detection backbone stages without SPPF and neck, then C2PSA and a pooled linear head, with batch-norm eps 1e-5. `predict()` returns the head's softmax as `Results.probs` on the official input (shorter side resized to 224 by Pillow's bilinear filter, center crop, RGB 0-1); `val()` reports top-1 and top-5 accuracy over a folder-per-class split and maps WordNet-id folders onto the ImageNet indices; `train()` runs the YOLO26 step with the batch-mean cross-entropy on LibreYOLO's classification pipeline at the official augmentation strengths; `export()` writes the logits to ONNX or TorchScript and the backends take the softmax. The options of the detection head (`end2end`, `rect`, `canvas`) are refused. Converted checkpoints are named `LibreYOLO26{size}-cls.pt` and carry the ImageNet-1k class names; `weights/parity_yolo26_classify.py`, `parity_yolo26_classify_train.py`, `parity_yolo26_classify_export.py` and `train_yolo26_classify_e2e.py` compare each step with the official model, and `docs/yolo26_training.md` lists the training data differences.
+
 #### Export and deployment
 
 - **YOLO26 export to ONNX and TorchScript.**

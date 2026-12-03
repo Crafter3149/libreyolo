@@ -228,7 +228,7 @@ ships:
 | `yolo9`     | `t`, `s`, `m`, `c` |
 | `yolo9_e2e` | `t`, `s`, `m`, `c` (inherited from yolo9) |
 | `yolo9_p2`  | `t`, `s` |
-| `yolo26`    | `n`, `s`, `m`, `l`, `x` (all 640) |
+| `yolo26`    | `n`, `s`, `m`, `l`, `x` (640; classify 224) |
 | `yolonas`   | `s`, `m`, `l` |
 | `hrnet`     | `w32`, `w48` (parallel-stream width; fixed person-crop canvases 256x192 and 384x288) |
 | `dekr`      | `w32` (HRNet parallel-stream width at 640; the export-friendly no-deformable-conv variant is recorded as `variant=no_dc` in checkpoint metadata, never in the size token) |
@@ -597,7 +597,7 @@ Detector-factory family support follows:
 | `yolo9`     | `("detect",)`                       | detect | detect-only (non-detect flagship variants removed in #436) |
 | `yolo9_e2e` | `("detect",)` (default)             | detect | detect-only |
 | `yolo9_p2`  | `("detect",)`                       | detect | detect-only |
-| `yolo26`    | `("detect", "segment")`             | detect | segment adds the official YOLO26 mask head (`-seg`); same sizes as detect; no published weights (convert with `weights/convert_yolo26_weights.py`) |
+| `yolo26`    | `("detect", "segment", "classify")` | detect | segment adds the official YOLO26 mask head (`-seg`); classify is the official YOLO26 classification network (`-cls`, 224 input, ImageNet-1k names); same sizes for every task; no published weights (convert with `weights/convert_yolo26_weights.py`) |
 | `dfine`     | `("detect", "segment")`             | detect | segment uses the D-FINE-seg mask head; same sizes as detect; COCO `-seg` weights on HF (detect-to-segment fine-tune needs an explicit transfer flag) |
 | `deim`      | `("detect",)` (default)             | detect | detect-only |
 | `deimv2`    | `("detect",)` (default)             | detect | detect-only |
@@ -737,9 +737,10 @@ LibreYOLONASl-obb.pt
 LibreDFINEn.pt            # detect (default)
 LibreDFINEn-seg.pt        # segment
 
-# yolo26 - detect + segment (converted from the official checkpoints, loaded by path)
+# yolo26 - detect + segment + classify (converted from the official checkpoints, loaded by path)
 LibreYOLO26n.pt           # detect (default)
 LibreYOLO26n-seg.pt       # segment
+LibreYOLO26n-cls.pt       # classify (224)
 
 # mask_rcnn - segment default + detect from one shared checkpoint
 LibreMaskRCNNr50.pt       # segment (default); pass task="detect" for boxes only

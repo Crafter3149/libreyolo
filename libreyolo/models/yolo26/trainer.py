@@ -17,6 +17,13 @@ supplies what YOLO26 training does differently:
   falling from ``warmup_bias_lr``; each optimizer step clips the gradient norm
   to ``clip_max_norm`` and updates the EMA. Accumulated gradients carry over
   epoch boundaries.
+
+The official classification trainer runs that same step.
+:class:`YOLO26ClassifyTrainer` changes what classification changes: the
+loss (the batch mean of the cross-entropy, so a batch's loss does not grow
+with its size), the folder-per-class data of LibreYOLO's classification
+pipeline, the head's dropout, and the score the best epoch is picked by.
+:data:`TRAINERS` holds the trainer of each task.
 """
 
 from __future__ import annotations
@@ -35,7 +42,7 @@ from tqdm import tqdm
 from ...data.augment.yolo9 import YOLO9MosaicMixupDataset, YOLO9TrainTransform
 from ...training.distributed import is_distributed, is_main_process
 from ...training.trainer import BaseTrainer
-from .config import YOLO26Config
+from .config import YOLO26ClassifyConfig, YOLO26Config
 from .loss import LOSSES, LossGains, progressive_weights
 from .optim import build_optimizer, choose_optimizer, nominal_iterations
 from .validator import VALIDATORS
@@ -117,10 +124,40 @@ class YOLO26Trainer(BaseTrainer):
     def get_model_tag(self) -> str:
         return f"YOLO26-{self.config.size}"
 
+    @staticmethod
+    def prepare_data(wrapper, data: str, *, allow_download_scripts: bool = False, single_cls: bool = False) -> str:
+        """Resolve the dataset YAML and give ``wrapper`` its class count and
+        names before the trainer is built. Returns the YAML's path."""
+        from libreyolo.data import load_data_config
+
+        try:
+            data_config = load_data_config(
+                data, autodownload=True, allow_scripts=allow_download_scripts, single_cls=single_cls
+            )
+            data = data_config.get("yaml_file", data)
+        except Exception as e:
+            raise FileNotFoundError(f"Failed to load dataset config '{data}': {e}") from e
+
+        yaml_nc = data_config.get("nc")
+        yaml_names = data_config.get("names")
+        if yaml_nc is None and yaml_names is not None:
+            yaml_nc = len(yaml_names)
+        if yaml_nc is not None and int(yaml_nc) != wrapper.nb_classes:
+            wrapper._rebuild_for_new_classes(int(yaml_nc))
+        if yaml_names is not None:
+            if isinstance(yaml_names, list):
+                yaml_names = dict(enumerate(yaml_names))
+            wrapper.names = wrapper._sanitize_names(yaml_names, wrapper.nb_classes)
+        return data
+
     def on_setup(self):
         loss = LOSSES[getattr(self.wrapper_model, "task", "detect")]
         self.criterion = loss(LossGains(box=self.config.box, cls=self.config.cls, l1=self.config.dfl))
-        self.branch_weights = progressive_weights(self.start_epoch, self.config.epochs)
+        self.on_epoch(self.start_epoch)
+
+    def on_epoch(self, epoch: int) -> None:
+        """Set what the loss reads per epoch: the weights of the two head branches."""
+        self.branch_weights = progressive_weights(epoch, self.config.epochs)
 
     def create_transforms(self):
         transform = YOLO9TrainTransform(
@@ -206,7 +243,7 @@ class YOLO26Trainer(BaseTrainer):
         schedule: StepSchedule = self.lr_scheduler
         batches = len(self.train_loader)
         self._set_epoch_lr(epoch)
-        self.branch_weights = progressive_weights(epoch, self.config.epochs)
+        self.on_epoch(epoch)
         # Each image's loss is summed, so data-parallel averaging needs the
         # global batch back.
         loss_scale = self.world_size if self.is_distributed else 1
@@ -280,4 +317,60 @@ class YOLO26Trainer(BaseTrainer):
         return avg_loss, val_metrics, avg_components, self._current_lrs()
 
 
-__all__ = ["StepSchedule", "YOLO26Trainer"]
+class YOLO26ClassifyTrainer(YOLO26Trainer):
+    """YOLO26 classification trainer: the YOLO26 step on the classification loss and data."""
+
+    best_metric_key = "fitness"
+    supports_class_weights = True
+
+    @classmethod
+    def _config_class(cls):
+        return YOLO26ClassifyConfig
+
+    def get_model_tag(self) -> str:
+        return f"YOLO26-{self.config.size}-cls"
+
+    @staticmethod
+    def _classify_normalization(wrapper) -> dict:
+        """Train on the normalization the model predicts with (the official
+        YOLO26 classifier's 0-1 scaling), not the ImageNet statistics."""
+        return {"mean": tuple(wrapper.norm_mean), "std": tuple(wrapper.norm_std)}
+
+    @staticmethod
+    def prepare_data(wrapper, data: str, **_) -> str:
+        """Nothing to resolve: the classes are the dataset's folders, which
+        the trainer reads when it builds its data."""
+        return data
+
+    def on_setup(self):
+        self.criterion = LOSSES["classify"]()
+
+    def on_epoch(self, epoch: int) -> None:
+        """The classification loss reads nothing per epoch."""
+
+    def create_transforms(self):
+        return None, None
+
+    def _setup_classify_data(self):
+        dataset = super()._setup_classify_data()
+        # Set here: the head was just rebuilt for the dataset's classes.
+        self.model.head.drop.p = self.config.dropout
+        return dataset
+
+    def on_forward(self, imgs: torch.Tensor, targets: torch.Tensor, polygons=None) -> dict:
+        return self.criterion(self.model(imgs), targets, self.class_weights)
+
+    def _run_classify_validation(self, epoch: int):
+        """Pick the best epoch by the validator's fitness, the mean of top-1
+        and top-5 accuracy, as the official trainer does."""
+        metrics = super()._run_classify_validation(epoch)
+        if metrics is not None:
+            metrics.update(best_metric=metrics["metrics"][self.best_metric_key], best_metric_key=self.best_metric_key)
+        return metrics
+
+
+# The trainer of each task.
+TRAINERS = {"detect": YOLO26Trainer, "segment": YOLO26Trainer, "classify": YOLO26ClassifyTrainer}
+
+
+__all__ = ["StepSchedule", "TRAINERS", "YOLO26ClassifyTrainer", "YOLO26Trainer"]

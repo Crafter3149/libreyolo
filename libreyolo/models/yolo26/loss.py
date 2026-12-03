@@ -1,5 +1,6 @@
 """YOLO26 training loss: per-branch task-aligned assignment and box/class terms,
-plus mask terms for segmentation.
+plus mask terms for segmentation; for classification, cross-entropy
+(:class:`YOLO26ClassifyLoss`). The rest of this text is the detection loss.
 
 Each head branch is supervised on its own. A branch picks positive anchors
 for every ground-truth box with a task-aligned assignment
@@ -671,8 +672,25 @@ def semantic_loss(logits: Tensor, target: Tensor) -> Tensor:
     return 0.5 * F.binary_cross_entropy_with_logits(logits, target) + 0.5 * dice.mean(dim=1).mean()
 
 
+class YOLO26ClassifyLoss:
+    """Classification loss: the cross-entropy of the batch, averaged over its images.
+
+    Call it with the training forward's ``{"logits": (B, nc)}``, the targets
+    (the class index of each image, or ``(B, nc)`` class probabilities as
+    batch mixing produces them) and, optionally, one weight per class; with
+    weights the mean is the weighted one. It returns ``total_loss``, which
+    is what gets back-propagated, and the same value as ``loss`` for logging.
+    """
+
+    TERMS: ClassVar[tuple[str, ...]] = ("loss",)
+
+    def __call__(self, outputs: dict, targets: Tensor, class_weights: Tensor | None = None) -> dict:
+        loss = F.cross_entropy(outputs["logits"], targets, weight=class_weights, reduction="mean")
+        return {"total_loss": loss, "loss": loss.detach()}
+
+
 # The loss of each task.
-LOSSES = {"detect": YOLO26Loss, "segment": YOLO26SegLoss}
+LOSSES = {"detect": YOLO26Loss, "segment": YOLO26SegLoss, "classify": YOLO26ClassifyLoss}
 
 
 __all__ = [
@@ -689,6 +707,7 @@ __all__ = [
     "MaskOverlap",
     "SegLossTerms",
     "SegmentTruth",
+    "YOLO26ClassifyLoss",
     "YOLO26Loss",
     "YOLO26SegLoss",
     "anchor_grid",

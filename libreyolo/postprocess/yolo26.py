@@ -1,4 +1,10 @@
-"""YOLO26 postprocessing for either head branch and either task.
+"""YOLO26 postprocessing: detections of either head branch, with masks for
+segmentation, and the probabilities of a classification model.
+
+A classification output needs no selection: :func:`probabilities` hands on
+the softmax the network computed.
+
+Detection and segmentation:
 
 The decoded output of both branches is ``(B, 4 + nc + E, A)``: xyxy boxes in
 canvas pixels, per-class sigmoid scores, then ``E`` extra channels: none for
@@ -236,6 +242,19 @@ def postprocess(
     return result
 
 
+def probabilities(output) -> Dict:
+    """The class probabilities of the first image of a classification output.
+
+    Args:
+        output: Eval output dict of the classification network; its
+            ``"probs"`` is the ``(B, nc)`` softmax the head computed.
+
+    Returns:
+        ``{"probs": (nc,) float32}``, on the device of the output.
+    """
+    return {"probs": output["probs"][0].float()}
+
+
 __all__ = [
     "MASK_CHUNK_PIXELS",
     "MaskRule",
@@ -247,4 +266,5 @@ __all__ = [
     "canvas_masks",
     "crop_masks",
     "postprocess",
+    "probabilities",
 ]

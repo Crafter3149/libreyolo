@@ -1,9 +1,16 @@
 """YOLO26 export: the graph exported runtimes run and the metadata they read.
 
 The graph is the network ``predict()`` runs (fused unless the model was
-loaded with ``fuse=False``), holding the head branch the model's ``end2end``
-selects at export time. It maps an ``images`` input, a ``(B, 3, H, W)`` RGB
-0-1 letterboxed canvas, to the outputs :data:`OUTPUTS` lists for the task:
+loaded with ``fuse=False``). It maps an ``images`` input, a ``(B, 3, H, W)``
+RGB 0-1 tensor, to the outputs :data:`OUTPUTS` lists for the task.
+
+Classification: the input is the model's center crop and the one output,
+``output``, is the ``(B, nc)`` logits. Backends take the softmax and rebuild
+the crop from the classification eval settings in the metadata, as for every
+LibreYOLO classifier; the keys below do not exist for it.
+
+Detection and segmentation: the input is a letterboxed canvas and the graph
+holds the head branch the model's ``end2end`` selects at export time:
 
 * ``output``: the decoded ``(B, 4 + nc + E, A)`` predictions: xyxy boxes in
   canvas pixels, sigmoid scores, then ``E`` mask coefficients (none for
@@ -58,8 +65,15 @@ class ExportOutput:
 
 PREDICTIONS = ExportOutput("output", "predictions", {2: "anchors"})
 PROTOS = ExportOutput("protos", "protos", {2: "proto_height", 3: "proto_width"})
+LOGITS = ExportOutput("output", "logits")
 # The outputs of each task's graph, in order.
-OUTPUTS = {"detect": (PREDICTIONS,), "segment": (PREDICTIONS, PROTOS)}
+OUTPUTS = {"detect": (PREDICTIONS,), "segment": (PREDICTIONS, PROTOS), "classify": (LOGITS,)}
+
+
+def emits_detections(task: str) -> bool:
+    """Whether a task's graph returns the decoded predictions of a head branch:
+    only then do the branch, the canvas policy and the stride exist."""
+    return PREDICTIONS in OUTPUTS[task]
 
 
 def check_canvas(canvas: str) -> str:
@@ -91,15 +105,16 @@ def postprocess_input(task: str, outputs) -> dict:
 
 
 class YOLO26ExportGraph(torch.nn.Module):
-    """A YOLO26 network returning the outputs of one head branch (:data:`OUTPUTS`)."""
+    """A YOLO26 network returning its task's outputs (:data:`OUTPUTS`), of the
+    head branch ``head_options`` select when the head has branches."""
 
-    def __init__(self, network: torch.nn.Module, end2end: bool):
+    def __init__(self, network: torch.nn.Module, head_options: dict):
         super().__init__()
         self.network = network
-        self.end2end = end2end
+        self.head_options = dict(head_options)
 
     def forward(self, x):
-        return self.network(x, end2end=self.end2end)
+        return self.network(x, **self.head_options)
 
 
 def export_graph(model) -> YOLO26ExportGraph:
@@ -111,11 +126,14 @@ def export_graph(model) -> YOLO26ExportGraph:
     """
     network = fused_network(model.model) if model.fuse else copy.deepcopy(model.model).eval()
     network.head.export = True
-    return YOLO26ExportGraph(network, model.end2end).eval()
+    return YOLO26ExportGraph(network, model._head_options()).eval()
 
 
 def export_metadata(model, canvas: str = "fixed") -> dict:
-    """The YOLO26 keys of the export metadata, in native types."""
+    """The YOLO26 keys of the export metadata, in native types: none for a
+    task whose graph emits no detections."""
+    if not emits_detections(model.task):
+        return {}
     return {"end2end": bool(model.end2end), "canvas": check_canvas(canvas), "stride": STRIDES[-1]}
 
 
@@ -141,8 +159,11 @@ def _read_bool(value) -> bool:
     raise ValueError(f"end2end must be true or false, got {value!r}")
 
 
-def read_runtime(end2end, canvas, stride) -> YOLO26Runtime:
-    """Parse the YOLO26 keys of export metadata: strings in ONNX, native types in TorchScript."""
+def read_runtime(end2end, canvas, stride, task: str = "detect") -> YOLO26Runtime | None:
+    """Parse the YOLO26 keys of export metadata: strings in ONNX, native types
+    in TorchScript. ``None`` for a ``task`` whose graph emits no detections."""
+    if not emits_detections(task):
+        return None
     missing = [name for name, value in (("end2end", end2end), ("canvas", canvas), ("stride", stride)) if value is None]
     if missing:
         raise ValueError(
@@ -158,6 +179,7 @@ __all__ = [
     "YOLO26ExportGraph",
     "YOLO26Runtime",
     "check_canvas",
+    "emits_detections",
     "export_graph",
     "export_metadata",
     "onnx_outputs",
