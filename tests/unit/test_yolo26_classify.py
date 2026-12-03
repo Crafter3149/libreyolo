@@ -4,7 +4,8 @@ PR-gate safe: no real weights, no network. Numerical parity against the
 official ``yolo26{n,s,m,l,x}-cls.pt`` is ``weights/parity_yolo26_classify.py``;
 these tests pin the layout those checkpoints need, the key mapping, the
 factory, the input and output of ``predict()``, the labels and scores of
-``val()`` and the loss and entry point of ``train()``.
+``val()``, the loss and entry point of ``train()`` and what ``export()``
+writes for the backends.
 """
 
 from __future__ import annotations
@@ -529,3 +530,99 @@ def test_training_draws_the_images_without_imagenet_normalization(tmp_path, monk
     # 0-1 pixels, as the model predicts on; ImageNet statistics would reach below 0 and above 1.
     assert seen and all(low >= 0.0 and high <= 1.0 for low, high, _ in seen)
     assert {p for _, _, p in seen} == {0.3}
+
+
+# =============================================================================
+# export(): the logits; the backend takes the softmax on the model's crop
+# =============================================================================
+
+EXPORT_FORMATS = ["torchscript", pytest.param("onnx", marks=pytest.mark.onnx)]
+EXPORT_NAMES = {0: "ok", 1: "scratch", 2: "dent", 3: "stain", 4: "crack"}
+
+
+@pytest.fixture(scope="module")
+def exported(tmp_path_factory):
+    """format -> (model, path), exported once per module."""
+    cache = {}
+
+    def get(fmt: str):
+        if fmt == "onnx":
+            pytest.importorskip("onnxruntime")
+        if fmt not in cache:
+            model = _random_model()
+            model.names = dict(EXPORT_NAMES)
+            out = tmp_path_factory.mktemp("yolo26-cls") / f"m.{fmt}"
+            cache[fmt] = (model, model.export(format=fmt, output_path=str(out)))
+        return cache[fmt]
+
+    return get
+
+
+@pytest.mark.parametrize("fmt", EXPORT_FORMATS)
+def test_backend_reads_the_task_names_and_eval_settings_from_the_file(exported, fmt):
+    model, path = exported(fmt)
+    backend = LibreYOLO(path, device="cpu")
+    assert (backend.task, backend.model_family, backend.nb_classes) == ("classify", "yolo26", 5)
+    assert backend.names == EXPORT_NAMES
+    assert (backend.crop_pct, backend.interpolation) == (1.0, "bilinear")
+    assert (tuple(backend.norm_mean), tuple(backend.norm_std)) == ((0.0, 0.0, 0.0), (1.0, 1.0, 1.0))
+    # No head branch and no canvas policy: those belong to the detection head.
+    assert backend.yolo26 is None
+
+
+@pytest.mark.parametrize("fmt", EXPORT_FORMATS)
+def test_exported_graph_returns_the_logits_of_the_inference_network(exported, fmt):
+    model, path = exported(fmt)
+    x = torch.rand(1, 3, 224, 224)
+    with torch.no_grad():
+        want = model.inference_network()(x)["logits"]
+    if fmt == "onnx":
+        import onnxruntime as ort
+
+        session = ort.InferenceSession(path, providers=["CPUExecutionProvider"])
+        assert [o.name for o in session.get_outputs()] == ["output"]
+        got = torch.from_numpy(session.run(None, {"images": x.numpy()})[0])
+        torch.testing.assert_close(got, want, atol=1e-4, rtol=1e-4)
+    else:
+        with torch.no_grad():
+            assert torch.equal(torch.jit.load(path)(x), want)
+
+
+@pytest.mark.parametrize("fmt", EXPORT_FORMATS)
+def test_backend_predicts_as_the_native_model(exported, fmt):
+    model, path = exported(fmt)
+    image = _image(320, 256)
+    want = model.predict(image).probs.data
+    got = LibreYOLO(path, device="cpu")(image).probs.data
+    assert got.shape == (5,)
+    if fmt == "onnx":
+        torch.testing.assert_close(got, want, atol=1e-5, rtol=1e-4)
+    else:
+        assert torch.equal(got, want)
+
+
+@pytest.mark.parametrize("canvas", ["fixed", "stride"])
+def test_canvas_is_refused_in_export(canvas):
+    with pytest.raises(ValueError, match="canvas is an option of the YOLO26 detection head"):
+        _random_model().export(format="torchscript", canvas=canvas)
+
+
+def test_export_metadata_has_no_detection_keys():
+    from libreyolo.models.yolo26.export import OUTPUTS, emits_detections, export_metadata, onnx_outputs, read_runtime
+
+    assert [output.key for output in OUTPUTS["classify"]] == ["logits"]
+    assert not emits_detections("classify") and emits_detections("detect") and emits_detections("segment")
+    assert export_metadata(_random_model()) == {}
+    assert read_runtime(None, None, None, task="classify") is None
+    assert onnx_outputs("classify", "fixed", dynamic=False) == (["output"], None)
+    assert onnx_outputs("classify", "fixed", dynamic=True) == (["output"], {"images": {0: "batch"}, "output": {0: "batch"}})
+
+
+def test_only_onnx_and_torchscript_are_open():
+    from libreyolo.export.support import EXPORT_FORMATS as ALL_FORMATS
+    from libreyolo.export.support import get_support
+
+    statuses = {fmt: get_support("yolo26", "classify", fmt).tier for fmt in ALL_FORMATS}
+    assert statuses == {fmt: "validated" if fmt in ("onnx", "torchscript") else "blocked" for fmt in ALL_FORMATS}
+    with pytest.raises(NotImplementedError, match="not been run or measured"):
+        _random_model().export(format="openvino")

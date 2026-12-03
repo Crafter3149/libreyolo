@@ -665,26 +665,36 @@ class LibreYOLO26(BaseModel):
     # Export options the exporter accepts for this family besides its own.
     EXPORT_OPTIONS = frozenset({"canvas"})
 
-    def export(self, format: str = "onnx", *, canvas: str = "fixed", **kwargs) -> str:
+    def export(self, format: str = "onnx", *, canvas: Optional[str] = None, **kwargs) -> str:
         """Export to ONNX or TorchScript (:meth:`BaseModel.export` options).
 
         The graph is :meth:`inference_network` (the unfused network with
-        ``fuse=False``) holding the branch ``end2end`` selects now, and
-        returns the decoded predictions, and for segmentation the
-        prototypes; the backend that loads the file runs this family's NMS
-        or top-K selection, masks and letterbox restore, reading the task,
-        the branch, the canvas policy, the stride and the class names from
-        the file's metadata (:mod:`.export`).
+        ``fuse=False``); the backend that loads the file reads the task and
+        the class names from its metadata (:mod:`.export`).
+
+        Detection and segmentation: the graph holds the branch ``end2end``
+        selects now and returns the decoded predictions, and for
+        segmentation the prototypes; the backend runs this family's NMS or
+        top-K selection, masks and letterbox restore, reading the branch,
+        the canvas policy and the stride from the metadata.
+
+        Classification: the graph returns the logits; the backend takes
+        their softmax on the model's center crop, which it rebuilds from the
+        eval settings in the metadata.
 
         Args:
-            canvas: ``"fixed"`` letterboxes every image onto the ``imgsz``
-                square (a fixed-shape ONNX graph); ``"stride"`` onto the
-                smallest multiple of 32 holding the image, as ``predict()``
-                does (an ONNX graph with dynamic height and width).
+            canvas: ``"fixed"`` (the default) letterboxes every image onto
+                the ``imgsz`` square (a fixed-shape ONNX graph); ``"stride"``
+                onto the smallest multiple of 32 holding the image, as
+                ``predict()`` does (an ONNX graph with dynamic height and
+                width). An option of the detection head: a classification
+                model refuses it.
         """
         from .export import check_canvas
 
-        return super().export(format=format, canvas=check_canvas(canvas), **kwargs)
+        canvas = self._detection_option("canvas", canvas, "fixed")
+        options = {} if canvas is None else {"canvas": check_canvas(canvas)}
+        return super().export(format=format, **options, **kwargs)
 
 
 __all__ = ["LibreYOLO26"]

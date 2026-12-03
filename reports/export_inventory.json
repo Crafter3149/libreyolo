@@ -3312,15 +3312,16 @@
     "class": "libreyolo.models.yolo26.model.LibreYOLO26",
     "tasks": [
       "detect",
-      "segment"
+      "segment",
+      "classify"
     ],
     "default_task": "detect",
     "sizes": {
-      "n": 640,
-      "s": 640,
-      "m": 640,
-      "l": 640,
-      "x": 640
+      "n": 224,
+      "s": 224,
+      "m": 224,
+      "l": 224,
+      "x": 224
     },
     "default_imgsz": {
       "n": 640,
@@ -3343,6 +3344,13 @@
         "m": 640,
         "l": 640,
         "x": 640
+      },
+      "classify": {
+        "n": 224,
+        "s": 224,
+        "m": 224,
+        "l": 224,
+        "x": 224
       }
     },
     "export_override": "custom",

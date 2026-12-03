@@ -137,6 +137,16 @@ _add("validated", ("yolo26",), ("segment",), ("onnx", "torchscript"),
 _add("blocked", ("yolo26",), ("segment",),
      tuple(fmt for fmt in EXPORT_FORMATS if fmt not in ("onnx", "torchscript")),
      reason="YOLO26 export to this format has not been run or measured; ONNX and TorchScript have.")
+_add("validated", ("yolo26",), ("classify",), ("onnx", "torchscript"),
+     reason=(
+         "Exported logits match inference_network() and backend predict() "
+         "matches native predict(): tests/unit/test_yolo26_classify.py, "
+         "weights/parity_yolo26_classify.py."
+     ),
+     constraint="FP32; fixed imgsz square; one output, the logits; the backend takes the softmax")
+_add("blocked", ("yolo26",), ("classify",),
+     tuple(fmt for fmt in EXPORT_FORMATS if fmt not in ("onnx", "torchscript")),
+     reason="YOLO26 export to this format has not been run or measured; ONNX and TorchScript have.")
 
 # Existing parity-backed paths. New validated rows must land with a parity test.
 _add(
