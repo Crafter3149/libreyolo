@@ -331,6 +331,12 @@ class YOLO26ClassifyTrainer(YOLO26Trainer):
         return f"YOLO26-{self.config.size}-cls"
 
     @staticmethod
+    def _classify_normalization(wrapper) -> dict:
+        """Train on the normalization the model predicts with (the official
+        YOLO26 classifier's 0-1 scaling), not the ImageNet statistics."""
+        return {"mean": tuple(wrapper.norm_mean), "std": tuple(wrapper.norm_std)}
+
+    @staticmethod
     def prepare_data(wrapper, data: str, **_) -> str:
         """Nothing to resolve: the classes are the dataset's folders, which
         the trainer reads when it builds its data."""

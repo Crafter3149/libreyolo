@@ -652,3 +652,18 @@ def test_only_onnx_and_torchscript_are_open():
     assert statuses == {fmt: "validated" if fmt in ("onnx", "torchscript") else "blocked" for fmt in ALL_FORMATS}
     with pytest.raises(NotImplementedError, match="not been run or measured"):
         _random_model().export(format="openvino")
+
+
+def test_other_families_keep_the_imagenet_training_normalization():
+    """Only the YOLO26 classify trainer trains on the model's own normalization;
+    a family declaring norm_mean/norm_std (ViT, CLIP, ...) keeps the shared default."""
+    from types import SimpleNamespace
+
+    from libreyolo.training.trainer import BaseTrainer
+
+    wrapper = SimpleNamespace(norm_mean=(0.5, 0.5, 0.5), norm_std=(0.5, 0.5, 0.5))
+    assert BaseTrainer._classify_normalization(wrapper) == {}
+    assert YOLO26ClassifyTrainer._classify_normalization(wrapper) == {
+        "mean": (0.5, 0.5, 0.5),
+        "std": (0.5, 0.5, 0.5),
+    }

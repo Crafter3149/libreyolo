@@ -1191,12 +1191,10 @@ class BaseTrainer(ABC):
 
     @staticmethod
     def _classify_normalization(wrapper) -> Dict[str, Any]:
-        """The normalization of the training images: the ``norm_mean`` and
-        ``norm_std`` a family declares for its eval transform, so it trains
-        on the values it predicts on. A family that declares none keeps the
-        ImageNet statistics."""
-        declared = {"mean": getattr(wrapper, "norm_mean", None), "std": getattr(wrapper, "norm_std", None)}
-        return {key: value for key, value in declared.items() if value is not None}
+        """Normalization overrides for the classification training transform.
+        None by default: the transform keeps the ImageNet statistics. A
+        family trainer overrides this to train on other values."""
+        return {}
 
     def _setup_classify_data(self):
         """Build the classification train dataloader from an ImageFolder root.
