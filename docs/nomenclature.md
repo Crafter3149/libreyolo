@@ -597,7 +597,7 @@ Detector-factory family support follows:
 | `yolo9`     | `("detect",)`                       | detect | detect-only (non-detect flagship variants removed in #436) |
 | `yolo9_e2e` | `("detect",)` (default)             | detect | detect-only |
 | `yolo9_p2`  | `("detect",)`                       | detect | detect-only |
-| `yolo26`    | `("detect",)`                       | detect | detect-only; no published weights (convert with `weights/convert_yolo26_weights.py`) |
+| `yolo26`    | `("detect", "segment")`             | detect | segment adds the official YOLO26 mask head (`-seg`); same sizes as detect; no published weights (convert with `weights/convert_yolo26_weights.py`) |
 | `dfine`     | `("detect", "segment")`             | detect | segment uses the D-FINE-seg mask head; same sizes as detect; COCO `-seg` weights on HF (detect-to-segment fine-tune needs an explicit transfer flag) |
 | `deim`      | `("detect",)` (default)             | detect | detect-only |
 | `deimv2`    | `("detect",)` (default)             | detect | detect-only |
@@ -736,6 +736,10 @@ LibreYOLONASl-obb.pt
 # dfine - detect + segment
 LibreDFINEn.pt            # detect (default)
 LibreDFINEn-seg.pt        # segment
+
+# yolo26 - detect + segment (converted from the official checkpoints, loaded by path)
+LibreYOLO26n.pt           # detect (default)
+LibreYOLO26n-seg.pt       # segment
 
 # mask_rcnn - segment default + detect from one shared checkpoint
 LibreMaskRCNNr50.pt       # segment (default); pass task="detect" for boxes only
