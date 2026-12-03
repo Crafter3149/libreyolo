@@ -162,8 +162,14 @@ class YOLO26ClassifyValidator(ClassifyValidator):
     LibreYOLO's classification validator, on the model's eval transform
     (:class:`~libreyolo.preprocess.yolo26.CenterCrop`). The official
     validator ranks the head's softmax instead of its logits, which orders
-    the classes the same way.
+    the classes the same way. ``fitness`` is the official one: the mean of
+    top-1 and top-5 accuracy.
     """
+
+    def _compute_metrics(self) -> Dict[str, float]:
+        metrics = super()._compute_metrics()
+        metrics["fitness"] = (metrics["metrics/accuracy_top1"] + metrics["metrics/accuracy_top5"]) / 2
+        return metrics
 
 
 # The validator of each task.

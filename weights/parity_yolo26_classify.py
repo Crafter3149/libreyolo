@@ -54,7 +54,39 @@ predict(), on real images:
 
    ``--threads`` sets torch's CPU thread count to the official predictor's.
 
-TF32 is disabled on both sides. Defaults run predict on CPU.
+val(), on a folder-per-class dataset whose class folders are ImageNet
+WordNet ids (``--data`` is the dataset root holding ``train/`` and ``val/``):
+
+3. (ref) ``reference-val`` runs the official ``val()`` at its defaults and
+   writes, per image, the label, the five classes its validator ranked first
+   and the probability vector, with its own top-1 and top-5 accuracy, its
+   settings and the network that ran. The official validation loader
+   shuffles the images, so the step reads them in the main process
+   (``workers=0``) and records the order they are drawn in. By default it
+   validates as ``YOLO(checkpoint).val()`` does: the model is loaded on the
+   CPU and its BatchNorm folded there before it moves to the device.
+   ``--from-path`` hands the official validator the checkpoint path instead,
+   as the ``yolo val`` command does: it then loads the weights onto the
+   device and folds there.
+4. ``libre-val`` runs ``LibreYOLO26.val()`` at its defaults and writes the
+   same. Two single factors separate its probabilities from the official
+   ones on CUDA: ``--fuse-on cpu`` folds BatchNorm where the official
+   validator folds it, and ``--order-of ref-val`` reads the images in the
+   order the official loader drew them, so every batch holds the same
+   images. ``--negative folder-order`` numbers the classes by
+   folder order instead of mapping the WordNet ids onto the ImageNet
+   indices, so the labels must then differ.
+5. ``compare-val`` pairs the two runs by file and reports whether the labels
+   are equal, the counts of top-1 and top-5 correct images on each side, the
+   images whose top-1 class or five top classes differ and the largest
+   probability difference. For an image whose probabilities differ it decodes
+   the file with cv2 and with Pillow and reports their pixel difference.
+
+       python weights/parity_yolo26_classify.py reference-val --official yolo26n-cls.pt --data imagenette160 --out ref-val
+       python weights/parity_yolo26_classify.py libre-val --weights LibreYOLO26n-cls.pt --data imagenette160 --out our-val
+       python weights/parity_yolo26_classify.py compare-val --ref ref-val --ours our-val
+
+TF32 is disabled on both sides. Defaults run predict on CPU, val on CUDA.
 """
 
 from __future__ import annotations
@@ -467,6 +499,241 @@ def compare_raw(ref_path: str, weights: str) -> int:
     return 0 if ok else 1
 
 
+# =============================================================================
+# val(): both sides, then one comparison
+# =============================================================================
+
+
+def _relative(files: list, root: str) -> list[str]:
+    return [Path(f).resolve().relative_to(Path(root).resolve()).as_posix() for f in files]
+
+
+def reference_val(official: str, data: str, out_dir: str, batch: int | None, from_path: bool = False) -> None:
+    import os
+
+    os.environ.setdefault("YOLO_AUTOINSTALL", "False")
+    import ultralytics
+    from ultralytics import YOLO
+    from ultralytics.models.yolo.classify import ClassificationValidator
+
+    _fp32_only()
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    kwargs = {
+        "data": data, "plots": False, "device": 0, "workers": 0,
+        "project": str(out), "name": "run", "exist_ok": True,
+    }
+    if batch is not None:
+        kwargs["batch"] = batch
+    used: dict = {}
+    probs: list = []
+    drawn: list = []
+    record: dict = {}
+
+    def start(validator) -> None:
+        names = ("imgsz", "batch", "half", "split", "rect", "augment", "single_cls", "fraction")
+        used.update({k: getattr(validator.args, k, None) for k in names})
+        dataset = validator.dataloader.dataset
+        used["transforms"] = [str(t) for t in dataset.torch_transforms.transforms]
+        used["shuffled"] = type(validator.dataloader.sampler).__name__
+        read = dataset.get_image_and_label
+
+        def recording(index, *args, **kwargs):
+            drawn.append(index)
+            return read(index, *args, **kwargs)
+
+        dataset.get_image_and_label = recording
+        # Each batch's network output passes through here, after the warmup.
+        postprocess = validator.postprocess
+
+        def recording_postprocess(preds):
+            probs.append(preds[0].float().cpu())
+            return postprocess(preds)
+
+        validator.postprocess = recording_postprocess
+
+    def end(validator) -> None:
+        samples = validator.dataloader.dataset.samples
+        record["files"] = [samples[index][0] for index in drawn]
+        record["targets"] = torch.cat(validator.targets).long()
+        record["top5"] = torch.cat(validator.pred).long()
+
+    if from_path:
+        validator = ClassificationValidator(args={"model": official, "imgsz": 224, **kwargs})
+        validator.add_callback("on_val_start", start)
+        validator.add_callback("on_val_end", end)
+        validator()
+        metrics = validator.metrics
+    else:
+        model = YOLO(official)
+        model.add_callback("on_val_start", start)
+        model.add_callback("on_val_end", end)
+        metrics = model.val(**kwargs)
+    summary = {
+        "settings": {**kwargs, **used},
+        "loaded": "checkpoint path (weights loaded onto the device)" if from_path else "YOLO(checkpoint) (model loaded on the CPU)",
+        "top1": float(metrics.top1),
+        "top5": float(metrics.top5),
+        "versions": {"torch": str(torch.__version__), "ultralytics": str(ultralytics.__version__)},
+    }
+    torch.save(
+        {
+            "files": _relative(record["files"], data),
+            "targets": record["targets"],
+            "top5": record["top5"],
+            "probs": torch.cat(probs),
+            "summary": summary,
+        },
+        out / "val.pt",
+    )
+    print(json.dumps(summary, default=str))
+
+
+def libre_val(
+    weights: str,
+    data: str,
+    out_dir: str,
+    batch: int | None,
+    workers: int,
+    fuse_on: str,
+    negative: str | None,
+    order_of: str | None = None,
+) -> None:
+    from _conversion_utils import add_repo_root_to_path
+
+    add_repo_root_to_path()
+    from libreyolo import LibreYOLO
+    from libreyolo.models.yolo26 import validator as yolo26_validator
+
+    _fp32_only()
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    model = LibreYOLO(weights, device="cuda")
+    _official_cuda_factors(model, fuse_on, "cpu", "as-drawn")
+    if negative == "folder-order":
+        model.names = {index: f"class_{index}" for index in model.names}
+    seen: dict = {"probs": [], "logits": [], "targets": []}
+    order = torch.load(Path(order_of) / "val.pt", map_location="cpu", weights_only=False)["files"] if order_of else None
+
+    class Recording(yolo26_validator.VALIDATORS["classify"]):
+        def _setup_dataloader(self):
+            loader = super()._setup_dataloader()
+            if order is not None:  # single factor: the official loader's batches
+                folder = loader.dataset._impl
+                by_file = dict(zip(_relative([path for path, _ in folder.samples], data), folder.samples))
+                folder.samples = [by_file[file] for file in order]
+                folder.targets = [label for _, label in folder.samples]
+            return loader
+
+        def _update_metrics(self, preds, targets, img_info, img_ids=None):
+            seen["validator"] = self
+            seen["probs"].append(preds["probs"].float().cpu())
+            seen["logits"].append(preds["logits"].float().cpu())
+            seen["targets"].append(targets.long().cpu())
+            super()._update_metrics(preds, targets, img_info, img_ids)
+
+    validator = yolo26_validator.VALIDATORS["classify"]
+    yolo26_validator.VALIDATORS["classify"] = Recording
+    try:
+        kwargs = {} if batch is None else {"batch": batch}
+        metrics = model.val(data=data, workers=workers, project=str(out), name="run", exist_ok=True, plots=False, **kwargs)
+    finally:
+        yolo26_validator.VALIDATORS["classify"] = validator
+    ran = seen["validator"]
+    logits = torch.cat(seen["logits"])
+    summary = {
+        "settings": {
+            "data": data, "batch": ran.config.batch_size, "imgsz": ran.config.imgsz, "half": ran.config.half,
+            "fuse_on": fuse_on, "order_of": order_of,
+        },
+        "network": _network_record(model.inference_network()),
+        "top1": float(metrics["metrics/accuracy_top1"]),
+        "top5": float(metrics["metrics/accuracy_top5"]),
+        "transforms": [str(t) for t in ran.dataloader.dataset.transform.transforms],
+    }
+    torch.save(
+        {
+            "files": _relative([path for path, _ in ran.dataloader.dataset._impl.samples], data),
+            "targets": torch.cat(seen["targets"]),
+            # The classes the validator ranks first: the largest logits.
+            "top5": logits.topk(min(5, logits.shape[1]), dim=1).indices,
+            "probs": torch.cat(seen["probs"]),
+            "summary": summary,
+        },
+        out / "val.pt",
+    )
+    print(json.dumps(summary, default=str))
+
+
+def _decoder_difference(path: Path) -> int:
+    """Largest pixel difference between the cv2 and the Pillow decode of a file (-1: shapes differ)."""
+    import cv2
+    import numpy as np
+    from PIL import Image
+
+    bgr = cv2.imread(str(path))
+    rgb = np.asarray(Image.open(path).convert("RGB"))
+    if bgr is None or bgr.shape != rgb.shape:
+        return -1
+    return int(np.abs(bgr[..., ::-1].astype(np.int16) - rgb.astype(np.int16)).max())
+
+
+def compare_val(ref_dir: str, ours_dir: str, data: str | None) -> int:
+    ref = torch.load(Path(ref_dir) / "val.pt", map_location="cpu", weights_only=False)
+    ours = torch.load(Path(ours_dir) / "val.pt", map_location="cpu", weights_only=False)
+    print(f"reference: {json.dumps(ref['summary'], default=str)}")
+    print(f"ours: {json.dumps(ours['summary'], default=str)}")
+    position = {file: i for i, file in enumerate(ours["files"])}
+    same_files = set(position) == set(ref["files"]) and len(position) == len(ref["files"])
+    same_order = ours["files"] == ref["files"]
+    if not same_files:
+        print(f"FILES DIFFER: reference {len(ref['files'])}, ours {len(ours['files'])}")
+        return 1
+    order = torch.tensor([position[file] for file in ref["files"]])
+    o_targets, o_top5, o_probs = ours["targets"][order], ours["top5"][order], ours["probs"][order]
+    r_targets, r_top5, r_probs = ref["targets"], ref["top5"], ref["probs"]
+    n = len(r_targets)
+    labels_equal = int((o_targets == r_targets).sum())
+
+    def correct(top5, targets):
+        hits = top5 == targets[:, None]
+        return int(hits[:, 0].sum()), int(hits.any(1).sum())
+
+    r_top1, r_top5_hits = correct(r_top5, r_targets)
+    o_top1, o_top5_hits = correct(o_top5, o_targets)
+    top1_differs = (o_top5[:, 0] != r_top5[:, 0]).nonzero().flatten().tolist()
+    top5_differs = (o_top5 != r_top5).any(1).nonzero().flatten().tolist()
+    prob_diff = (o_probs.double() - r_probs.double()).abs().amax(1)
+    moved = (prob_diff > 0).nonzero().flatten().tolist()
+    print(
+        "| images | same order | labels equal | top-1 correct official / ours | top-5 correct official / ours "
+        "| own top-1 official / ours | own top-5 official / ours | top-1 class differs | top-5 classes differ "
+        "| images with another probability | max abs probability |"
+    )
+    print("|---|---|---|---|---|---|---|---|---|---|---|")
+    print(
+        f"| {n} | {same_order} | {labels_equal} | {r_top1} / {o_top1} | {r_top5_hits} / {o_top5_hits} | "
+        f"{ref['summary']['top1']:.6f} / {ours['summary']['top1']:.6f} | {ref['summary']['top5']:.6f} / {ours['summary']['top5']:.6f} | "
+        f"{len(top1_differs)} | {len(top5_differs)} | {len(moved)} | {float(prob_diff.max()):.3g} |"
+    )
+    for i in sorted(set(top1_differs + top5_differs))[:20]:
+        print(
+            f"    {ref['files'][i]}: label {int(r_targets[i])}, official top-5 {r_top5[i].tolist()}, ours {o_top5[i].tolist()}, "
+            f"max abs probability {float(prob_diff[i]):.3g}"
+        )
+    if data and moved:
+        worst = sorted(moved, key=lambda i: -float(prob_diff[i]))[:20]
+        decoders = {ref["files"][i]: _decoder_difference(Path(data) / ref["files"][i]) for i in worst}
+        differing = {file: diff for file, diff in decoders.items() if diff != 0}
+        print(
+            f"decoders (cv2 against Pillow) on the {len(worst)} images whose probabilities moved most: "
+            f"{len(differing)} decode to other pixels {differing}"
+        )
+    ok = labels_equal == n and (r_top1, r_top5_hits) == (o_top1, o_top5_hits)
+    print("VAL PARITY OK" if ok else "VAL PARITY FAILED")
+    return 0 if ok else 1
+
+
 def _bool(text: str) -> bool:
     return text.lower() in ("1", "true", "yes")
 
@@ -505,7 +772,37 @@ def main() -> int:
     p.add_argument("--fuse-on", choices=("device", "cpu"), default="device", help="single factor: where BatchNorm is folded")
     p.add_argument("--scale-on", choices=("cpu", "device"), default="cpu", help="single factor: where the input is scaled to 0-1")
 
+    p = steps.add_parser("reference-val", help="(ref) official val() on a folder-per-class dataset")
+    p.add_argument("--official", required=True)
+    p.add_argument("--data", required=True)
+    p.add_argument("--out", required=True)
+    p.add_argument("--batch", type=int, default=None)
+    p.add_argument("--from-path", action="store_true", help="give the official validator the checkpoint path, as `yolo val` does")
+
+    p = steps.add_parser("libre-val", help="LibreYOLO26 val() on a folder-per-class dataset")
+    p.add_argument("--weights", required=True)
+    p.add_argument("--data", required=True)
+    p.add_argument("--out", required=True)
+    p.add_argument("--batch", type=int, default=None)
+    p.add_argument("--workers", type=int, default=2)
+    p.add_argument("--fuse-on", choices=("device", "cpu"), default="device", help="single factor: where BatchNorm is folded")
+    p.add_argument("--order-of", default=None, help="single factor: a reference-val folder whose image order to read in")
+    p.add_argument("--negative", choices=("folder-order",), default=None, help="break the label mapping on purpose")
+
+    p = steps.add_parser("compare-val", help="per-image comparison of two val runs")
+    p.add_argument("--ref", required=True)
+    p.add_argument("--ours", required=True)
+    p.add_argument("--data", default=None, help="dataset root, to compare the decoders on images that differ")
+
     args = parser.parse_args()
+    if args.step == "reference-val":
+        reference_val(args.official, args.data, args.out, args.batch, args.from_path)
+        return 0
+    if args.step == "libre-val":
+        libre_val(args.weights, args.data, args.out, args.batch, args.workers, args.fuse_on, args.negative, args.order_of)
+        return 0
+    if args.step == "compare-val":
+        return compare_val(args.ref, args.ours, args.data)
     if args.step == "reference-raw":
         reference_raw(args.official, args.coco, args.seed, args.devices, args.out)
         return 0

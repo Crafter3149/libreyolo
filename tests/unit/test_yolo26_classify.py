@@ -3,7 +3,8 @@
 PR-gate safe: no real weights, no network. Numerical parity against the
 official ``yolo26{n,s,m,l,x}-cls.pt`` is ``weights/parity_yolo26_classify.py``;
 these tests pin the layout those checkpoints need, the key mapping, the
-factory and the input and output of ``predict()``.
+factory, the input and output of ``predict()`` and the labels and scores
+of ``val()``.
 """
 
 from __future__ import annotations
@@ -359,3 +360,70 @@ def test_end2end_is_refused(value):
     with pytest.raises(ValueError, match="a classify model has no such head"):
         model.end2end = value
     model.end2end = None
+
+
+# =============================================================================
+# val(): top-1 and top-5 over a folder-per-class split
+# =============================================================================
+
+
+def _folder_dataset(root, classes, per_class: int = 2, size=(96, 80)):
+    """A folder-per-class dataset: ``per_class`` images per class in ``train`` and ``val``."""
+    rng = np.random.default_rng(0)
+    for split in ("train", "val"):
+        for name in classes:
+            folder = root / split / name
+            folder.mkdir(parents=True)
+            for i in range(per_class):
+                Image.fromarray(rng.integers(0, 255, (size[1], size[0], 3), dtype=np.uint8)).save(folder / f"{i}.jpg")
+    return str(root)
+
+
+def _always_predicting(model: LibreYOLO26, index: int) -> LibreYOLO26:
+    """``model`` with a head that scores class ``index`` first and ``index + 1`` second on any image."""
+    with torch.no_grad():
+        linear = model.model.head.linear
+        linear.weight.zero_()
+        linear.bias.zero_()
+        linear.bias[index], linear.bias[index + 1] = 5.0, 1.0
+    return model
+
+
+def test_val_scores_top1_and_top5_and_the_official_fitness(tmp_path):
+    data = _folder_dataset(tmp_path / "data", [f"c{i}" for i in range(8)])
+    model = _always_predicting(_random_model(nb_classes=8), 2)
+    metrics = model.val(data=data, batch=4, workers=0, device="cpu", project=str(tmp_path / "val"), plots=False)
+    # Every image gets class 2 first and class 3 second; four more classes complete the five.
+    assert metrics["metrics/accuracy_top1"] == pytest.approx(1 / 8)
+    assert 2 / 8 <= metrics["metrics/accuracy_top5"] <= 5 / 8
+    assert metrics["fitness"] == pytest.approx((metrics["metrics/accuracy_top1"] + metrics["metrics/accuracy_top5"]) / 2)
+
+
+def test_val_maps_wordnet_folders_onto_the_imagenet_indices(tmp_path):
+    synsets = imagenet1k_synset_list()
+    data = _folder_dataset(tmp_path / "data", [synsets[5], synsets[700]])
+    model = _random_model(nb_classes=1000)
+    model.names = imagenet1k_names()
+    _always_predicting(model, 700)
+    metrics = model.val(data=data, batch=4, workers=0, device="cpu", project=str(tmp_path / "val"), plots=False)
+    # The labels are 5 and 700, not the folder positions 0 and 1.
+    assert metrics["metrics/accuracy_top1"] == pytest.approx(0.5)
+
+
+def test_val_reads_the_images_through_the_declared_eval_settings(tmp_path, monkeypatch):
+    data = _folder_dataset(tmp_path / "data", ["a", "b"], per_class=1)
+    model = _random_model(nb_classes=2)
+    batches = []
+    forward = model._forward
+    monkeypatch.setattr(model, "_forward", lambda x: batches.append(x.cpu()) or forward(x))
+    model.val(data=data, batch=4, workers=0, device="cpu", project=str(tmp_path / "val"), plots=False)
+    files = sorted((tmp_path / "data" / "val").glob("*/*.jpg"))
+    expected = torch.stack([model._preprocess(str(f))[0][0] for f in files])
+    # The batches before the last one are the validator's warmup.
+    assert torch.equal(batches[-1], expected)
+
+
+@pytest.mark.parametrize("rect", [True, False])
+def test_rect_is_refused_in_val(tmp_path, rect):
+    with pytest.raises(ValueError, match="rect is an option of the YOLO26 detection head"):
+        _random_model().val(data=str(tmp_path), rect=rect)
